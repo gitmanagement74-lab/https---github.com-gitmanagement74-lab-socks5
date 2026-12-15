@@ -1,0 +1,47 @@
+{
+  "name": "crm",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n api,web \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "tsx watch server/index.ts",
+    "dev:web": "vite",
+    "db:migrate": "tsx server/migrate.ts",
+    "db:check": "node scripts/check-schema.mjs",
+    "build": "tsc -b && tsc -p tsconfig.server.json --noEmit false --outDir build && vite build",
+    "typecheck:server": "tsc -p tsconfig.server.json --noEmit",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "start": "node build/server/index.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cookie-parser": "^1.4.7",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "lucide-react": "^1.91.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "teleproto": "^1.237.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.10",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "concurrently": "^10.1.0",
+    "oxlint": "^1.97.0",
+    "tsx": "^4.23.16",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.3"
+  }
+}

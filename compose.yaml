@@ -1,0 +1,78 @@
+services:
+  telecrm:
+    build: .
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+      DATABASE_PATH: /data/telecrm.sqlite
+      APP_ORIGINS: ${APP_ORIGINS:?Set APP_ORIGINS in .env.hosted}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-12}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:?Set BOOTSTRAP_ADMIN_EMAIL in .env.hosted}
+      BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-Administrator}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?Set BOOTSTRAP_ADMIN_PASSWORD in .env.hosted}
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_SESSION_ENCRYPTION_KEY: ${TELEGRAM_SESSION_ENCRYPTION_KEY:-}
+      TELEGRAM_PROXY_URL: ${TELEGRAM_PROXY_URL:-}
+    expose:
+      - "3001"
+    volumes:
+      - telecrm_data:/data
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3001/api/health').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env.hosted}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      telecrm:
+        condition: service_healthy
+
+  duckdns:
+    image: curlimages/curl:8.12.1
+    restart: unless-stopped
+    environment:
+      DUCKDNS_SUBDOMAIN: ${DUCKDNS_SUBDOMAIN:?Set DUCKDNS_SUBDOMAIN in .env.hosted}
+      DUCKDNS_TOKEN: ${DUCKDNS_TOKEN:?Set DUCKDNS_TOKEN in .env.hosted}
+    entrypoint:
+      - /bin/sh
+      - -c
+    command: |
+      while true; do
+        response=$$(curl --fail --silent --show-error --get \
+          --data-urlencode "domains=$$DUCKDNS_SUBDOMAIN" \
+          --data-urlencode "token=$$DUCKDNS_TOKEN" \
+          --data-urlencode "ip=" \
+          https://www.duckdns.org/update) || response=""
+        if [ "$$response" = "OK" ]; then
+          echo "DuckDNS update succeeded"
+        else
+          echo "DuckDNS update failed"
+        fi
+        sleep 300
+      done
+
+volumes:
+  telecrm_data:
+  caddy_data:
+  caddy_config:
