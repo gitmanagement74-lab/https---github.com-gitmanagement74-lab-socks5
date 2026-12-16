@@ -65,6 +65,19 @@ export async function initializeDatabase() {
   )
   await pool.query(
     `UPDATE telegram_accounts SET status = 'inactive', connection_status = 'disconnected', updated_at = now()
-     WHERE deleted_at IS NULL AND status = 'active' AND connection_status = 'connected'`,
+     WHERE deleted_at IS NULL AND status = 'active' AND connection_status = 'connected'
+       AND NOT EXISTS (
+         SELECT 1 FROM telegram_account_sessions s WHERE s.account_id = telegram_accounts.id
+       )`,
+  )
+  await pool.query(
+    `UPDATE campaigns SET status = 'paused', updated_at = now()
+     WHERE status IN ('scheduled', 'running')
+       AND id IN (
+         SELECT ca.campaign_id
+         FROM campaign_accounts ca
+         JOIN telegram_accounts a ON a.id = ca.account_id
+         WHERE a.deleted_at IS NOT NULL OR a.status != 'active' OR a.connection_status != 'connected'
+       )`,
   )
 }

@@ -11,18 +11,18 @@ import { inTransaction, pool, type DbClient } from './db.js'
 import {
   activateTelegramSession, beginTelegramLogin, cancelTelegramLogin, connectSavedTelegramAccount,
   checkConfiguredTelegramProxy, disconnectTelegramAccount, getTelegramInboxMessages, listTelegramInboxDialogs,
-  markTelegramInboxRead, sendTelegramInboxMessage, TelegramIntegrationError, verifyTelegramLogin,
+  markTelegramInboxRead, sendTelegramInboxMessage, TELEGRAM_RECONNECT_REQUIRED, TelegramIntegrationError, verifyTelegramLogin,
 } from './telegram.js'
 
 type UserSession = { id: string; email: string; name: string; roles: string[] }
 type ApiRequest = Request & { user?: UserSession }
 type ProxyDbRow = { id: string; host: string; port: number; protocol: string; country: string; city: string; status: string; ping_ms: number | null; created_at: string }
-type RecipientDbRow = { id: string; first_name: string; last_name: string; telegram_username: string | null; country: string; created_at: string }
+type RecipientDbRow = { id: string; first_name: string; last_name: string; telegram_username: string | null; phone_number: string | null; country: string; created_at: string }
 type CampaignDbRow = { id: string; name: string; description: string; status: string; recipient_limit: number; schedule_at: string | null; created_at: string }
 type TelegramAccountDbRow = {
   id: string; account_name: string; phone_number: string | null; telegram_user_id: string | null; username: string | null
   status: string; connection_status: string; daily_message_limit: number; messages_sent_today: number
-  total_messages_sent: number; last_activity_at: string | null; created_at: string
+  total_messages_sent: number; last_activity_at: string | null; created_at: string; has_session?: number
 }
 class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -43,10 +43,9 @@ const telegramAccountSchema = z.object({
   phoneNumber: z.string().trim().regex(/^\+[1-9]\d{6,14}$/, 'Use an international phone number such as +15551234567.'),
 })
 const recipientSchema = z.object({
-  firstName: z.string().trim().max(120).default(''),
-  lastName: z.string().trim().max(120).default(''),
-  username: z.string().trim().min(1).max(64).transform((value) => value.replace(/^@/, '')),
-  country: z.string().trim().max(100).default(''),
+  name: z.string().trim().min(1).max(120),
+  phoneNumber: z.string().trim().transform(normalizePhoneNumber)
+    .refine((value) => value.length > 0, 'Use an international phone number such as +15551234567.'),
   consent: z.boolean().default(false),
   consentSource: z.string().trim().max(500).default(''),
 })
@@ -57,8 +56,11 @@ const importRecipientSchema = z.object({
 const campaignSchema = z.object({
   name: z.string().trim().min(1).max(200),
   description: z.string().trim().max(5000).default(''),
-  recipientCount: z.coerce.number().int().min(1).max(100000),
-  schedule: z.string().date().nullable().default(null),
+  message: z.string().trim().min(1).max(4096),
+  recipientIds: z.array(uuidSchema).min(1).max(1000)
+    .refine((ids) => new Set(ids).size === ids.length, 'Select each recipient only once.'),
+  accountId: uuidSchema,
+  scheduleAt: z.string().datetime({ offset: true }),
 })
 const warmupPlanSchema = z.object({
   accountId: uuidSchema,
@@ -110,7 +112,16 @@ app.use(cookieParser())
 app.use((req, res, next) => {
   const origin = req.get('origin')
   const allowedOrigins = env.APP_ORIGINS.split(',').map((item) => item.trim()).filter(Boolean)
-  if (origin && !allowedOrigins.includes(origin)) {
+  const host = req.get('host')
+  let sameOrigin = false
+  if (origin && host) {
+    try {
+      sameOrigin = new URL(origin).origin === new URL(`${req.protocol}://${host}`).origin
+    } catch {
+      sameOrigin = false
+    }
+  }
+  if (origin && !allowedOrigins.includes(origin) && !sameOrigin) {
     res.status(403).json({ error: 'Request origin is not allowed.' })
     return
   }
@@ -278,26 +289,28 @@ app.get('/api/public/agent-links/:code', agentReferralLimiter, async (req, res) 
 app.post('/api/public/agent-links/:code/leads', agentReferralLimiter, async (req, res) => {
   const code = z.string().regex(/^[A-Za-z0-9_-]{10,24}$/).parse(req.params.code)
   const input = z.object({
-    firstName: z.string().trim().min(1).max(120),
-    lastName: z.string().trim().max(120).default(''),
-    username: z.string().trim().min(1).max(40).transform((value) => value.replace(/^@/, ''))
-      .refine((value) => /^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(value), 'Enter a valid Telegram username.'),
-    phoneNumber: z.string().trim().max(64).default(''),
+    name: z.string().trim().min(1).max(120),
+    phoneNumber: z.string().trim().min(1).max(64),
     consent: z.boolean().default(false),
   }).parse(req.body)
-  const phoneNumber = input.phoneNumber ? normalizePhoneNumber(input.phoneNumber) : ''
-  if (input.phoneNumber && !phoneNumber) throw new HttpError(400, 'Enter the phone number in international format, such as +15551234567.')
+  const phoneNumber = normalizePhoneNumber(input.phoneNumber)
+  if (!phoneNumber) throw new HttpError(400, 'Enter the phone number in international format, such as +15551234567.')
   const link = await pool.query<{ id: string; revoked_at: string | null }>(
     'SELECT id, revoked_at FROM agent_links WHERE code = $1 LIMIT 1',
     [code],
   )
   if (!link.rows[0] || link.rows[0].revoked_at) throw new HttpError(404, 'This agent link is no longer available.')
   const recipient = await inTransaction(async (client) => {
-    const created = await client.query<{ id: string; telegram_username: string }>(
-      `INSERT INTO recipients (id, first_name, last_name, telegram_username, phone_number, source, agent_link_id)
-       VALUES ($1, $2, $3, lower($4), $5, 'agent_link', $6)
-       RETURNING id, telegram_username`,
-      [randomUUID(), input.firstName, input.lastName, input.username, phoneNumber || null, link.rows[0].id],
+    const duplicate = await client.query(
+      'SELECT 1 FROM recipients WHERE phone_number = $1 AND deleted_at IS NULL LIMIT 1',
+      [phoneNumber],
+    )
+    if (duplicate.rowCount) throw new HttpError(409, 'A recipient with this phone number already exists.')
+    const created = await client.query<{ id: string }>(
+      `INSERT INTO recipients (id, first_name, phone_number, source, agent_link_id)
+       VALUES ($1, $2, $3, 'agent_link', $4)
+       RETURNING id`,
+      [randomUUID(), input.name, phoneNumber, link.rows[0].id],
     )
     if (input.consent) {
       await client.query(
@@ -314,7 +327,7 @@ app.post('/api/public/agent-links/:code/leads', agentReferralLimiter, async (req
     )
     return created.rows[0]
   })
-  res.status(201).json({ id: recipient.id, username: recipient.telegram_username })
+  res.status(201).json({ id: recipient.id })
 })
 
 app.use('/api', requireAuth)
@@ -329,7 +342,7 @@ app.get('/api/summary', async (_req, res) => {
       (SELECT count(*) FROM recipients WHERE deleted_at IS NULL) AS recipient_count,
       (SELECT count(*) FROM eligible_recipients) AS eligible_recipient_count,
       (SELECT count(*) FROM campaigns WHERE deleted_at IS NULL) AS campaign_count,
-      (SELECT count(*) FROM campaigns WHERE deleted_at IS NULL AND status = 'scheduled') AS scheduled_campaign_count,
+      (SELECT count(*) FROM campaigns WHERE deleted_at IS NULL AND status IN ('scheduled', 'running')) AS scheduled_campaign_count,
       (SELECT count(*) FROM telegram_accounts WHERE deleted_at IS NULL) AS account_count,
       (SELECT coalesce(sum(total_messages_sent), 0) FROM telegram_accounts WHERE deleted_at IS NULL) AS messages_sent
   `)
@@ -453,7 +466,8 @@ app.get('/api/telegram-accounts', async (_req, res) => {
     SELECT id, account_name, phone_number, telegram_user_id, username, status, connection_status,
       daily_message_limit,
       CASE WHEN messages_sent_today_date = date('now') THEN messages_sent_today ELSE 0 END AS messages_sent_today,
-      total_messages_sent, last_activity_at, created_at
+      total_messages_sent, last_activity_at, created_at,
+      EXISTS (SELECT 1 FROM telegram_account_sessions s WHERE s.account_id = telegram_accounts.id) AS has_session
     FROM telegram_accounts
     WHERE deleted_at IS NULL
     ORDER BY created_at DESC
@@ -465,6 +479,7 @@ app.get('/api/telegram-accounts', async (_req, res) => {
     status: row.status, connectionStatus: row.connection_status,
     dailyMessageLimit: row.daily_message_limit, messagesSentToday: row.messages_sent_today,
     totalMessagesSent: row.total_messages_sent, lastActivityAt: row.last_activity_at ?? '',
+    hasSession: Boolean(row.has_session),
     createdAt: row.created_at,
   })))
 })
@@ -493,6 +508,7 @@ app.post('/api/telegram-accounts', requireRoles('admin'), async (req: ApiRequest
     status: account.status, connectionStatus: account.connection_status,
     dailyMessageLimit: account.daily_message_limit, messagesSentToday: account.messages_sent_today,
     totalMessagesSent: account.total_messages_sent, lastActivityAt: account.last_activity_at ?? '',
+    hasSession: false,
     createdAt: account.created_at,
   })
 })
@@ -594,6 +610,12 @@ app.post('/api/telegram-accounts/:id/disconnect', requireRoles('admin'), async (
        WHERE id = $1 AND deleted_at IS NULL`,
       [id, savedSession.rowCount ? 'inactive' : 'authentication_required'],
     )
+    await client.query(
+      `UPDATE campaigns SET status = 'paused', updated_at = now()
+       WHERE status IN ('scheduled', 'running')
+         AND id IN (SELECT campaign_id FROM campaign_accounts WHERE account_id = $1)`,
+      [id],
+    )
     await writeActivity(client, req.user!.id, 'telegram_account.disconnected', 'telegram_account', id, `Disconnected Telegram account ${account.rows[0].account_name}`)
   })
   res.status(204).end()
@@ -612,6 +634,12 @@ app.delete('/api/telegram-accounts/:id', requireRoles('admin'), async (req: ApiR
       [id],
     )
     if (!result.rowCount) throw new HttpError(404, 'Telegram account not found.')
+    await client.query(
+      `UPDATE campaigns SET status = 'paused', updated_at = now()
+       WHERE status IN ('scheduled', 'running')
+         AND id IN (SELECT campaign_id FROM campaign_accounts WHERE account_id = $1)`,
+      [id],
+    )
     await client.query('DELETE FROM telegram_account_sessions WHERE account_id = $1', [id])
     await client.query('UPDATE account_proxy_bindings SET unbound_at = now() WHERE account_id = $1 AND unbound_at IS NULL', [id])
     await writeActivity(client, req.user!.id, 'telegram_account.deleted', 'telegram_account', id, `Removed Telegram account ${result.rows[0].account_name}`)
@@ -1115,30 +1143,21 @@ app.post('/api/inbox/conversations/:id/reply', requireRoles('admin', 'campaign_m
 app.get('/api/recipients', async (req, res) => {
   const search = z.string().trim().max(200).default('').parse(req.query.q ?? '')
   const { rows } = await pool.query(`
-    SELECT r.id, r.first_name, r.last_name, r.telegram_username, r.country, r.created_at,
-      COALESCE((SELECT c.status
-          FROM recipient_consent_records c
-          WHERE c.recipient_id = r.id AND c.purpose = 'campaign_marketing'
-          ORDER BY c.recorded_at DESC, c.id DESC LIMIT 1) = 'granted' AND r.unsubscribed_at IS NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM suppression_list s
-          WHERE (s.recipient_id = r.id)
-            OR (s.identifier_type = 'telegram_username' AND s.normalized_value = lower(r.telegram_username))
-            OR (s.identifier_type = 'telegram_user_id' AND s.normalized_value = r.telegram_user_id)
-        ), false) AS consent,
+    SELECT r.id, r.first_name, r.last_name, r.phone_number, r.created_at,
+      EXISTS (SELECT 1 FROM eligible_recipients er WHERE er.id = r.id) AS consent,
       (SELECT c.source
        FROM recipient_consent_records c
        WHERE c.recipient_id = r.id AND c.purpose = 'campaign_marketing'
        ORDER BY c.recorded_at DESC, c.id DESC LIMIT 1) AS consent_source
     FROM recipients r
     WHERE r.deleted_at IS NULL
-      AND ($1 = '' OR lower(coalesce(r.first_name, '') || ' ' || coalesce(r.last_name, '') || ' ' || coalesce(r.telegram_username, '') || ' ' || coalesce(r.country, '')) LIKE '%' || lower($1) || '%')
+      AND ($1 = '' OR lower(coalesce(r.first_name, '') || ' ' || coalesce(r.last_name, '') || ' ' || coalesce(r.phone_number, '')) LIKE '%' || lower($1) || '%')
     ORDER BY r.created_at DESC
     LIMIT 1000
   `, [search])
   res.json(rows.map((row) => ({
-    id: row.id, firstName: row.first_name, lastName: row.last_name,
-    username: row.telegram_username ?? '', country: row.country,
+    id: row.id, name: [row.first_name, row.last_name].filter(Boolean).join(' '),
+    phoneNumber: row.phone_number ?? '',
     consent: Boolean(row.consent), consentSource: row.consent_source ?? '',
     addedAt: row.created_at,
   })))
@@ -1148,11 +1167,16 @@ app.post('/api/recipients', requireRoles('admin', 'campaign_manager'), async (re
   const input = recipientSchema.parse(req.body)
   if (input.consent && !input.consentSource) throw new HttpError(400, 'A consent source is required when recording opt-in.')
   const recipient = await inTransaction(async (client) => {
+    const duplicate = await client.query(
+      'SELECT 1 FROM recipients WHERE phone_number = $1 AND deleted_at IS NULL LIMIT 1',
+      [input.phoneNumber],
+    )
+    if (duplicate.rowCount) throw new HttpError(409, 'A recipient with this phone number already exists.')
     const { rows } = await client.query<RecipientDbRow>(
-      `INSERT INTO recipients (id, first_name, last_name, telegram_username, country, source)
-       VALUES ($1, $2, $3, lower($4), $5, 'manual')
-       RETURNING id, first_name, last_name, telegram_username, country, created_at`,
-      [randomUUID(), input.firstName, input.lastName, input.username, input.country],
+      `INSERT INTO recipients (id, first_name, phone_number, source)
+       VALUES ($1, $2, $3, 'manual')
+       RETURNING id, first_name, last_name, telegram_username, phone_number, country, created_at`,
+      [randomUUID(), input.name, input.phoneNumber],
     )
     const row = rows[0]
     if (input.consent) {
@@ -1162,12 +1186,11 @@ app.post('/api/recipients', requireRoles('admin', 'campaign_manager'), async (re
         [randomUUID(), row.id, input.consentSource, req.user!.id],
       )
     }
-    await writeActivity(client, req.user!.id, 'recipient.created', 'recipient', row.id, `Added recipient ${row.telegram_username}`)
+    await writeActivity(client, req.user!.id, 'recipient.created', 'recipient', row.id, 'Added recipient contact')
     return row
   })
   res.status(201).json({
-    id: recipient.id, firstName: recipient.first_name, lastName: recipient.last_name,
-    username: recipient.telegram_username, country: recipient.country,
+    id: recipient.id, name: recipient.first_name, phoneNumber: recipient.phone_number,
     consent: input.consent, consentSource: input.consentSource, addedAt: recipient.created_at,
   })
 })
@@ -1182,12 +1205,16 @@ app.post('/api/recipients/import', requireRoles('admin', 'campaign_manager'), as
     )
     let imported = 0
     for (const [index, row] of input.rows.entries()) {
+      const duplicate = await client.query(
+        'SELECT 1 FROM recipients WHERE phone_number = $1 AND deleted_at IS NULL LIMIT 1',
+        [row.phoneNumber],
+      )
       const inserted = await client.query<{ id: string }>(
-        `INSERT INTO recipients (id, first_name, last_name, telegram_username, country, source)
-         VALUES ($1, $2, $3, lower($4), $5, 'csv_import')
-         ON CONFLICT DO NOTHING
-         RETURNING id`,
-        [randomUUID(), row.firstName, row.lastName, row.username, row.country],
+        `INSERT INTO recipients (id, first_name, phone_number, source)
+         SELECT $1, $2, $3, 'csv_import'
+         WHERE $4 = 0
+         ON CONFLICT DO NOTHING RETURNING id`,
+        [randomUUID(), row.name, row.phoneNumber, duplicate.rowCount],
       )
       const recipientId = inserted.rows[0]?.id ?? null
       let errorMessage = ''
@@ -1197,11 +1224,11 @@ app.post('/api/recipients/import', requireRoles('admin', 'campaign_manager'), as
           await client.query(
             `INSERT INTO recipient_consent_records (id, recipient_id, purpose, status, source, recorded_by)
              VALUES ($1, $2, 'campaign_marketing', 'granted', $3, $4)`,
-            [randomUUID(), recipientId, row.consentSource, req.user!.id],
+            [randomUUID(), recipientId, row.consentSource || `CSV import: ${input.fileName}`, req.user!.id],
           )
         }
       } else {
-        errorMessage = 'Duplicate Telegram username or user ID.'
+        errorMessage = 'Duplicate phone number.'
       }
       await client.query(
         `INSERT INTO recipient_import_rows (id, import_id, row_number, recipient_id, row_data, error_message)
@@ -1224,8 +1251,8 @@ app.patch('/api/recipients/:id/consent', requireRoles('admin', 'campaign_manager
   const id = uuidSchema.parse(req.params.id)
   const input = z.object({ consent: z.boolean(), source: z.string().trim().min(1).max(500) }).parse(req.body)
   const changed = await inTransaction(async (client) => {
-    const recipient = await client.query<{ telegram_username: string | null; telegram_user_id: string | null }>(
-      'SELECT telegram_username, telegram_user_id FROM recipients WHERE id = $1 AND deleted_at IS NULL',
+    const recipient = await client.query<{ telegram_username: string | null; telegram_user_id: string | null; phone_number: string | null }>(
+      'SELECT telegram_username, telegram_user_id, phone_number FROM recipients WHERE id = $1 AND deleted_at IS NULL',
       [id],
     )
     if (!recipient.rowCount) throw new HttpError(404, 'Recipient not found.')
@@ -1237,13 +1264,16 @@ app.patch('/api/recipients/:id/consent', requireRoles('admin', 'campaign_manager
     )
     if (!input.consent) {
       await client.query('UPDATE recipients SET unsubscribed_at = now(), updated_at = now() WHERE id = $1', [id])
-      const value = recipient.rows[0].telegram_user_id ?? recipient.rows[0].telegram_username
-      const type = recipient.rows[0].telegram_user_id ? 'telegram_user_id' : 'telegram_username'
-      if (value) {
+      const identifiers = [
+        { type: 'telegram_user_id', value: recipient.rows[0].telegram_user_id },
+        { type: 'phone', value: recipient.rows[0].phone_number },
+        { type: 'telegram_username', value: recipient.rows[0].telegram_username },
+      ].filter((identifier): identifier is { type: string; value: string } => Boolean(identifier.value))
+      for (const identifier of identifiers) {
         await client.query(
           `INSERT INTO suppression_list (id, recipient_id, identifier_type, normalized_value, reason, source)
-           VALUES ($1, $2, $3, lower($4), 'consent withdrawn', $5) ON CONFLICT DO NOTHING`,
-          [randomUUID(), id, type, value, input.source],
+           VALUES ($1, $2, $3, CASE WHEN $3 = 'phone' THEN $4 ELSE lower($4) END, 'consent withdrawn', $5) ON CONFLICT DO NOTHING`,
+          [randomUUID(), id, identifier.type, identifier.value, input.source],
         )
       }
       await client.query(
@@ -1255,7 +1285,7 @@ app.patch('/api/recipients/:id/consent', requireRoles('admin', 'campaign_manager
     } else {
       await client.query('UPDATE recipients SET unsubscribed_at = NULL, updated_at = now() WHERE id = $1', [id])
     }
-    await writeActivity(client, req.user!.id, input.consent ? 'recipient.consent_granted' : 'recipient.consent_withdrawn', 'recipient', id, `${input.consent ? 'Recorded opt-in for' : 'Revoked consent for'} ${recipient.rows[0].telegram_username ?? id}`)
+    await writeActivity(client, req.user!.id, input.consent ? 'recipient.consent_granted' : 'recipient.consent_withdrawn', 'recipient', id, `${input.consent ? 'Recorded opt-in for' : 'Revoked consent for'} recipient`)
     const eligible = await client.query('SELECT EXISTS (SELECT 1 FROM eligible_recipients WHERE id = $1) AS eligible', [id])
     return { consent: Boolean(eligible.rows[0].eligible) }
   })
@@ -1265,34 +1295,55 @@ app.patch('/api/recipients/:id/consent', requireRoles('admin', 'campaign_manager
 app.delete('/api/recipients/:id', requireRoles('admin'), async (req: ApiRequest, res) => {
   const id = uuidSchema.parse(req.params.id)
   await inTransaction(async (client) => {
-    const result = await client.query(
-      'UPDATE recipients SET deleted_at = now(), updated_at = now() WHERE id = $1 AND deleted_at IS NULL RETURNING telegram_username',
+    const result = await client.query<{ phone_number: string | null; telegram_username: string | null; telegram_user_id: string | null }>(
+      'UPDATE recipients SET deleted_at = now(), updated_at = now() WHERE id = $1 AND deleted_at IS NULL RETURNING phone_number, telegram_username, telegram_user_id',
       [id],
     )
     if (!result.rowCount) throw new HttpError(404, 'Recipient not found.')
-    await client.query(
-      `INSERT INTO suppression_list (id, recipient_id, identifier_type, normalized_value, reason, source)
-       SELECT $2, id, 'telegram_username', lower(telegram_username), 'record deleted', 'administrator'
-       FROM recipients WHERE id = $1 AND telegram_username IS NOT NULL
-       ON CONFLICT DO NOTHING`,
-      [id, randomUUID()],
-    )
-    await writeActivity(client, req.user!.id, 'recipient.deleted', 'recipient', id, `Removed recipient ${result.rows[0].telegram_username ?? id}`)
+    const recipient = result.rows[0]
+    if (recipient.phone_number) {
+      await client.query(
+        `INSERT INTO suppression_list (id, recipient_id, identifier_type, normalized_value, reason, source)
+         VALUES ($1, $2, 'phone', $3, 'record deleted', 'administrator') ON CONFLICT DO NOTHING`,
+        [randomUUID(), id, recipient.phone_number],
+      )
+    }
+    if (recipient.telegram_username) {
+      await client.query(
+        `INSERT INTO suppression_list (id, recipient_id, identifier_type, normalized_value, reason, source)
+         VALUES ($1, $2, 'telegram_username', lower($3), 'record deleted', 'administrator') ON CONFLICT DO NOTHING`,
+        [randomUUID(), id, recipient.telegram_username],
+      )
+    }
+    if (recipient.telegram_user_id) {
+      await client.query(
+        `INSERT INTO suppression_list (id, recipient_id, identifier_type, normalized_value, reason, source)
+         VALUES ($1, $2, 'telegram_user_id', $3, 'record deleted', 'administrator') ON CONFLICT DO NOTHING`,
+        [randomUUID(), id, recipient.telegram_user_id],
+      )
+    }
+    await writeActivity(client, req.user!.id, 'recipient.deleted', 'recipient', id, 'Removed recipient contact')
   })
   res.status(204).end()
 })
 
 app.get('/api/campaigns', async (_req, res) => {
-  const { rows } = await pool.query<CampaignDbRow & { review_required: number; recipient_count: number }>(`
+  const { rows } = await pool.query<CampaignDbRow & { review_required: number; recipient_count: number; sent_count: number; failed_count: number; last_failure: string | null }>(`
     SELECT c.id, c.name, c.description, c.status, c.recipient_limit, c.schedule_at, c.created_at,
       c.review_required OR EXISTS (
         SELECT 1 FROM campaign_recipients cr
         WHERE cr.campaign_id = c.id
           AND NOT EXISTS (SELECT 1 FROM eligible_recipients er WHERE er.id = cr.recipient_id)
       ) AS review_required,
-      count(cr.recipient_id) AS recipient_count
+      count(cr.recipient_id) AS recipient_count,
+      sum(CASE WHEN cm.status = 'sent' THEN 1 ELSE 0 END) AS sent_count,
+      sum(CASE WHEN cm.status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+      (SELECT cm.failure_reason FROM campaign_messages cm
+       WHERE cm.campaign_id = c.id AND cm.failure_reason <> ''
+       ORDER BY cm.updated_at DESC LIMIT 1) AS last_failure
     FROM campaigns c
     LEFT JOIN campaign_recipients cr ON cr.campaign_id = c.id
+    LEFT JOIN campaign_messages cm ON cm.campaign_id = c.id AND cm.recipient_id = cr.recipient_id
     WHERE c.deleted_at IS NULL
     GROUP BY c.id
     ORDER BY c.created_at DESC
@@ -1300,58 +1351,181 @@ app.get('/api/campaigns', async (_req, res) => {
   `)
   res.json(rows.map((row) => ({
     id: row.id, name: row.name, description: row.description,
-    recipientCount: row.recipient_count, schedule: row.schedule_at ? new Date(row.schedule_at).toISOString().slice(0, 10) : '',
-    status: row.review_required ? 'Review consent' : row.status[0].toUpperCase() + row.status.slice(1),
+    recipientCount: row.recipient_count, sentCount: row.sent_count ?? 0, failedCount: row.failed_count ?? 0,
+    schedule: row.schedule_at ?? '',
+    status: row.status[0].toUpperCase() + row.status.slice(1),
+    reviewRequired: Boolean(row.review_required),
+    lastFailure: row.last_failure ?? '',
     createdAt: row.created_at,
   })))
 })
 
 app.post('/api/campaigns', requireRoles('admin', 'campaign_manager'), async (req: ApiRequest, res) => {
   const input = campaignSchema.parse(req.body)
+  const scheduledAt = new Date(input.scheduleAt)
+  if (scheduledAt.getTime() <= Date.now()) throw new HttpError(400, 'Choose a future schedule time.')
   const campaign = await inTransaction(async (client) => {
-    const eligible = await client.query<{ count: string }>(
-      'SELECT count(*) AS count FROM eligible_recipients',
+    const account = await client.query<{ id: string }>(
+      `SELECT a.id FROM telegram_accounts a
+       JOIN telegram_account_sessions s ON s.account_id = a.id
+       WHERE a.id = $1 AND a.deleted_at IS NULL
+         AND a.status = 'active' AND a.connection_status = 'connected'
+       LIMIT 1`,
+      [input.accountId],
     )
-    if (input.recipientCount > Number(eligible.rows[0].count)) {
-      throw new HttpError(409, 'Requested recipients exceed the currently consented, unsuppressed audience.')
+    if (!account.rowCount) throw new HttpError(409, 'Choose a connected Telegram account with a saved, authenticated session.')
+
+    const recipientPlaceholders = input.recipientIds.map((_id, index) => `$${index + 1}`).join(', ')
+    const eligible = await client.query<{ id: string; first_name: string; last_name: string; phone_number: string | null }>(
+      `SELECT r.id, r.first_name, r.last_name, r.phone_number
+       FROM recipients r JOIN eligible_recipients er ON er.id = r.id
+       WHERE r.id IN (${recipientPlaceholders})`,
+      input.recipientIds,
+    )
+    if (eligible.rowCount !== input.recipientIds.length) {
+      throw new HttpError(409, 'Every selected recipient must have documented consent and not be suppressed.')
     }
+    if (eligible.rows.some((recipient) => !recipient.phone_number)) {
+      throw new HttpError(409, 'Every selected recipient must have an international phone number.')
+    }
+
     const created = await client.query<CampaignDbRow>(
       `INSERT INTO campaigns (id, name, description, status, recipient_limit, schedule_at, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       VALUES ($1, $2, $3, 'scheduled', $4, $5, $6)
        RETURNING id, name, description, status, recipient_limit, schedule_at, created_at`,
-      [randomUUID(), input.name, input.description, input.schedule ? 'scheduled' : 'draft', input.recipientCount, input.schedule ? `${input.schedule}T00:00:00.000Z` : null, req.user!.id],
+      [randomUUID(), input.name, input.description, input.recipientIds.length, scheduledAt.toISOString(), req.user!.id],
     )
     const row = created.rows[0]
-    await client.query(
-      `INSERT INTO campaign_recipients (campaign_id, recipient_id)
-       SELECT $1, r.id
-       FROM recipients r
-       WHERE EXISTS (SELECT 1 FROM eligible_recipients er WHERE er.id = r.id)
-       ORDER BY r.created_at, r.id
-       LIMIT $2`,
-      [row.id, input.recipientCount],
-    )
-    await writeActivity(client, req.user!.id, 'campaign.created', 'campaign', row.id, `Created campaign “${input.name}”`)
+    await client.query('INSERT INTO campaign_accounts (campaign_id, account_id) VALUES ($1, $2)', [row.id, input.accountId])
+    for (const recipient of eligible.rows) {
+      await client.query(
+        `INSERT INTO campaign_recipients (campaign_id, recipient_id, status)
+         VALUES ($1, $2, 'queued')`,
+        [row.id, recipient.id],
+      )
+      await client.query(
+        `INSERT INTO campaign_messages (id, campaign_id, recipient_id, account_id, body, status, scheduled_at)
+         VALUES ($1, $2, $3, $4, $5, 'pending', $6)`,
+        [randomUUID(), row.id, recipient.id, input.accountId, input.message, scheduledAt.toISOString()],
+      )
+    }
+    await writeActivity(client, req.user!.id, 'campaign.created', 'campaign', row.id, `Scheduled campaign “${input.name}” for ${eligible.rows.length} consented recipients`)
     return row
   })
   res.status(201).json({
     id: campaign.id, name: campaign.name, description: campaign.description,
-    recipientCount: input.recipientCount, schedule: input.schedule ?? '',
-    status: campaign.status === 'scheduled' ? 'Scheduled' : 'Draft', createdAt: campaign.created_at,
+    recipientCount: input.recipientIds.length, sentCount: 0, failedCount: 0,
+    schedule: campaign.schedule_at ?? '', status: 'Scheduled', reviewRequired: false, lastFailure: '', createdAt: campaign.created_at,
   })
 })
 
 app.patch('/api/campaigns/:id/status', requireRoles('admin', 'campaign_manager'), async (req: ApiRequest, res) => {
   const id = uuidSchema.parse(req.params.id)
-  const input = z.object({ status: z.enum(['draft', 'archived']) }).parse(req.body)
+  const input = z.object({ status: z.enum(['scheduled', 'paused', 'cancelled', 'archived']) }).parse(req.body)
+  if (input.status === 'scheduled') {
+    const account = await pool.query<{
+      id: string
+      status: string
+      connection_status: string
+      has_session: number
+    }>(
+      `SELECT a.id, a.status, a.connection_status,
+         EXISTS (SELECT 1 FROM telegram_account_sessions s WHERE s.account_id = a.id) AS has_session
+       FROM campaign_accounts ca
+       JOIN telegram_accounts a ON a.id = ca.account_id
+       WHERE ca.campaign_id = $1 AND a.deleted_at IS NULL
+       LIMIT 1`,
+      [id],
+    )
+    if (!account.rows[0]) throw new HttpError(409, 'The campaign has no available Telegram account.')
+    if (account.rows[0].status !== 'active' || account.rows[0].connection_status !== 'connected') {
+      if (!account.rows[0].has_session) {
+        throw new HttpError(409, 'Reconnect the campaign’s Telegram account before retrying; no saved session is available.')
+      }
+      const restored = await connectSavedTelegramAccount(account.rows[0].id)
+      if (!restored) {
+        throw new HttpError(409, 'Reconnect the campaign’s Telegram account before retrying; its saved session could not be restored.')
+      }
+      await pool.query(
+        `UPDATE telegram_accounts SET telegram_user_id = $2, username = $3, status = 'active',
+           connection_status = 'connected', last_activity_at = now(), updated_at = now()
+         WHERE id = $1 AND deleted_at IS NULL`,
+        [account.rows[0].id, restored.telegramUserId, restored.username || null],
+      )
+    }
+  }
   await inTransaction(async (client) => {
-    const result = await client.query(
-      `UPDATE campaigns SET status = $2, updated_at = now()
-       WHERE id = $1 AND deleted_at IS NULL RETURNING name`,
+    const current = await client.query<{ name: string; status: string }>(
+      'SELECT name, status FROM campaigns WHERE id = $1 AND deleted_at IS NULL',
+      [id],
+    )
+    if (!current.rows[0]) throw new HttpError(404, 'Campaign not found.')
+    if (input.status === 'paused' && !['scheduled', 'running'].includes(current.rows[0].status)) {
+      throw new HttpError(409, 'Only a scheduled or running campaign can be paused.')
+    }
+    if (input.status === 'scheduled') {
+      if (!['paused', 'cancelled'].includes(current.rows[0].status)) {
+        throw new HttpError(409, 'Only a paused campaign or a cancelled campaign with a confirmed unsent message can be resumed.')
+      }
+      if (current.rows[0].status === 'cancelled') {
+        const retryable = await client.query(
+          `SELECT 1 FROM campaign_messages
+           WHERE campaign_id = $1 AND status = 'failed' AND failure_reason = $2 LIMIT 1`,
+          [id, TELEGRAM_RECONNECT_REQUIRED],
+        )
+        if (!retryable.rowCount) throw new HttpError(409, 'This cancelled campaign has no confirmed-unsent messages to retry.')
+      }
+      await client.query(
+        `UPDATE campaign_messages SET status = 'pending', failure_reason = '', claimed_at = NULL, updated_at = now()
+         WHERE campaign_id = $1 AND status = 'failed' AND failure_reason = $2`,
+        [id, TELEGRAM_RECONNECT_REQUIRED],
+      )
+      await client.query(
+        `UPDATE campaign_recipients SET status = 'queued'
+         WHERE campaign_id = $1 AND status = 'failed' AND EXISTS (
+           SELECT 1 FROM campaign_messages cm
+           WHERE cm.campaign_id = campaign_recipients.campaign_id
+             AND cm.recipient_id = campaign_recipients.recipient_id
+             AND cm.status = 'pending'
+         )`,
+        [id],
+      )
+      const pending = await client.query(
+        `SELECT 1 FROM campaign_messages WHERE campaign_id = $1 AND status = 'pending' LIMIT 1`,
+        [id],
+      )
+      if (!pending.rowCount) throw new HttpError(409, 'This campaign has no pending messages to resume.')
+      const connectedAccount = await client.query(
+        `SELECT 1 FROM campaign_accounts ca
+         JOIN telegram_accounts a ON a.id = ca.account_id
+         JOIN telegram_account_sessions s ON s.account_id = a.id
+         WHERE ca.campaign_id = $1 AND a.deleted_at IS NULL
+           AND a.status = 'active' AND a.connection_status = 'connected'
+         LIMIT 1`,
+        [id],
+      )
+      if (!connectedAccount.rowCount) throw new HttpError(409, 'Reconnect the campaign’s Telegram account before resuming.')
+    }
+    if (input.status === 'cancelled' && !['scheduled', 'running', 'paused'].includes(current.rows[0].status)) {
+      throw new HttpError(409, 'Only a scheduled, running, or paused campaign can be cancelled.')
+    }
+    await client.query(
+      'UPDATE campaigns SET status = $2, updated_at = now() WHERE id = $1',
       [id, input.status],
     )
-    if (!result.rowCount) throw new HttpError(404, 'Campaign not found.')
-    await writeActivity(client, req.user!.id, `campaign.${input.status}`, 'campaign', id, `Changed “${result.rows[0].name}” to ${input.status}`)
+    if (input.status === 'cancelled' || input.status === 'archived') {
+      await client.query(
+        `UPDATE campaign_messages SET status = 'cancelled', failure_reason = 'Campaign cancelled before delivery.'
+         WHERE campaign_id = $1 AND status = 'pending'`,
+        [id],
+      )
+      await client.query(
+        `UPDATE campaign_recipients SET status = 'skipped'
+         WHERE campaign_id = $1 AND status = 'queued'`,
+        [id],
+      )
+    }
+    await writeActivity(client, req.user!.id, `campaign.${input.status}`, 'campaign', id, `Changed “${current.rows[0].name}” to ${input.status}`)
   })
   res.status(204).end()
 })
@@ -1360,10 +1534,21 @@ app.delete('/api/campaigns/:id', requireRoles('admin'), async (req: ApiRequest, 
   const id = uuidSchema.parse(req.params.id)
   await inTransaction(async (client) => {
     const result = await client.query(
-      'UPDATE campaigns SET deleted_at = now(), updated_at = now() WHERE id = $1 AND deleted_at IS NULL RETURNING name',
+      `UPDATE campaigns SET status = 'cancelled', deleted_at = now(), updated_at = now()
+       WHERE id = $1 AND deleted_at IS NULL RETURNING name`,
       [id],
     )
     if (!result.rowCount) throw new HttpError(404, 'Campaign not found.')
+    await client.query(
+      `UPDATE campaign_messages SET status = 'cancelled', failure_reason = 'Campaign deleted before delivery.'
+       WHERE campaign_id = $1 AND status = 'pending'`,
+      [id],
+    )
+    await client.query(
+      `UPDATE campaign_recipients SET status = 'skipped'
+       WHERE campaign_id = $1 AND status = 'queued'`,
+      [id],
+    )
     await writeActivity(client, req.user!.id, 'campaign.deleted', 'campaign', id, `Deleted campaign plan “${result.rows[0].name}”`)
   })
   res.status(204).end()
@@ -1391,7 +1576,7 @@ app.get('/api/workspace/export', async (req: ApiRequest, res) => {
     pool.query('SELECT (SELECT count(*) FROM proxies WHERE deleted_at IS NULL) AS proxies, (SELECT count(*) FROM recipients WHERE deleted_at IS NULL) AS recipients, (SELECT count(*) FROM campaigns WHERE deleted_at IS NULL) AS campaigns'),
     pool.query('SELECT id, host, port, protocol, country, city, status, created_at FROM proxies WHERE deleted_at IS NULL ORDER BY created_at DESC'),
     pool.query(`
-      SELECT r.id, r.first_name, r.last_name, r.telegram_username, r.country,
+      SELECT r.id, r.first_name, r.last_name, r.phone_number, r.telegram_username, r.country,
         EXISTS (SELECT 1 FROM eligible_recipients er WHERE er.id = r.id) AS consent, r.created_at
       FROM recipients r WHERE r.deleted_at IS NULL ORDER BY r.created_at DESC
     `),

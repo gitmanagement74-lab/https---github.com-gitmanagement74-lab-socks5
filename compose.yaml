@@ -31,48 +31,24 @@ services:
       retries: 3
       start_period: 30s
 
-  caddy:
-    image: caddy:2-alpine
+  cloudflared:
+    image: cloudflare/cloudflared:latest
     restart: unless-stopped
-    environment:
-      DOMAIN: ${DOMAIN:?Set DOMAIN in .env.hosted}
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
+    command:
+      - tunnel
+      - --no-autoupdate
+      - run
+      - --token-file
+      - /run/secrets/cloudflare_tunnel_token
+    secrets:
+      - cloudflare_tunnel_token
     depends_on:
       telecrm:
         condition: service_healthy
 
-  duckdns:
-    image: curlimages/curl:8.12.1
-    restart: unless-stopped
-    environment:
-      DUCKDNS_SUBDOMAIN: ${DUCKDNS_SUBDOMAIN:?Set DUCKDNS_SUBDOMAIN in .env.hosted}
-      DUCKDNS_TOKEN: ${DUCKDNS_TOKEN:?Set DUCKDNS_TOKEN in .env.hosted}
-    entrypoint:
-      - /bin/sh
-      - -c
-    command: |
-      while true; do
-        response=$$(curl --fail --silent --show-error --get \
-          --data-urlencode "domains=$$DUCKDNS_SUBDOMAIN" \
-          --data-urlencode "token=$$DUCKDNS_TOKEN" \
-          --data-urlencode "ip=" \
-          https://www.duckdns.org/update) || response=""
-        if [ "$$response" = "OK" ]; then
-          echo "DuckDNS update succeeded"
-        else
-          echo "DuckDNS update failed"
-        fi
-        sleep 300
-      done
-
 volumes:
   telecrm_data:
-  caddy_data:
-  caddy_config:
+
+secrets:
+  cloudflare_tunnel_token:
+    file: ./deploy/cloudflare-tunnel-token

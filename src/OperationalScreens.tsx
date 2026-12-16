@@ -144,9 +144,7 @@ export function PublicLeadForm({ code }: { code: string }) {
       await apiRequest(`/api/public/agent-links/${encodeURIComponent(code)}/leads`, {
         method: 'POST',
         body: jsonBody({
-          firstName: String(form.get('firstName') ?? '').trim(),
-          lastName: String(form.get('lastName') ?? '').trim(),
-          username: String(form.get('username') ?? '').trim(),
+          name: String(form.get('name') ?? '').trim(),
           phoneNumber: String(form.get('phoneNumber') ?? '').trim(),
           consent: form.get('consent') === 'on',
         }),
@@ -164,12 +162,10 @@ export function PublicLeadForm({ code }: { code: string }) {
       <div className="brand-mark"><Bot size={18} /></div>
       {error && !link ? <><h1>Link unavailable</h1><p>{error}</p></> : !link ? <><h1>Loading referral form…</h1><p>Please wait.</p></> : complete
         ? <><h1>Thanks, {link.agentName} received your details.</h1><p>Your information was added to the workspace. Marketing consent was recorded only if you selected it.</p></>
-        : <><div className="eyebrow">REFERRAL FROM {link.agentName.toUpperCase()}</div><h1>{link.title}</h1><p>Share your Telegram details so the team can follow up.</p>
+        : <><div className="eyebrow">REFERRAL FROM {link.agentName.toUpperCase()}</div><h1>{link.title}</h1><p>Share your name and phone number so the team can follow up.</p>
           <form onSubmit={(event) => void submit(event)} className="form-grid">
-            <label className="field">First name<input name="firstName" required maxLength={120} autoComplete="given-name" /></label>
-            <label className="field">Last name<input name="lastName" maxLength={120} autoComplete="family-name" /></label>
-            <label className="field full">Telegram username<input name="username" required maxLength={40} placeholder="@username" autoComplete="username" /><small>Use the username shown on your Telegram profile.</small></label>
-            <label className="field full">Phone number (optional)<input name="phoneNumber" type="tel" maxLength={64} placeholder="+15551234567" autoComplete="tel" /></label>
+            <label className="field full">Name<input name="name" required maxLength={120} autoComplete="name" /></label>
+            <label className="field full">Phone number<input name="phoneNumber" type="tel" required maxLength={20} placeholder="+15551234567" autoComplete="tel" /><small>Use international format.</small></label>
             <label className="public-consent"><input name="consent" type="checkbox" /><span>I agree to receive relevant messages on Telegram. This is optional and can be withdrawn later.</span></label>
             {error && <div className="form-error full"><AlertTriangle size={15} />{error}</div>}
             <button type="submit" className="button button-primary full" disabled={saving}>{saving ? 'Submitting…' : 'Send my details'}</button>
@@ -602,7 +598,7 @@ function TemplatesPage() {
 
   return <>
     <PageTitle eyebrow="MESSAGING TOOLS" title="Message Templates" description="Create and reuse saved message text. Templates do not send messages on their own." />
-    <div className="notice"><MessageSquareText size={16} /><span>Templates are plain text records for manual use. This workspace does not perform campaign delivery.</span></div>
+    <div className="notice"><MessageSquareText size={16} /><span>Choose a saved template or write a custom message when setting up a campaign.</span></div>
     <ErrorNotice error={error} />
     <div className="content-grid module-grid">
       <section className="panel module-card">

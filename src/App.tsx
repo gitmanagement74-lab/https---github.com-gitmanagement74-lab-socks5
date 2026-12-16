@@ -16,30 +16,33 @@ type ProxyEntry = {
   country: string; city: string; boundAccount: string; status: string; ping: number | null; createdAt: string
 }
 type Recipient = {
-  id: string; firstName: string; lastName: string; username: string; country: string
+  id: string; name: string; phoneNumber: string
   consent: boolean; consentSource: string; addedAt: string
 }
 type Campaign = {
-  id: string; name: string; description: string; recipientCount: number
-  schedule: string; status: 'Draft' | 'Scheduled' | 'Archived' | 'Review consent'; createdAt: string
+  id: string; name: string; description: string; recipientCount: number; sentCount: number; failedCount: number
+  schedule: string; status: 'Draft' | 'Scheduled' | 'Running' | 'Paused' | 'Completed' | 'Cancelled' | 'Archived' | 'Failed'
+  reviewRequired: boolean; lastFailure: string; createdAt: string
 }
 type TelegramAccount = {
   id: string; accountName: string; phoneNumber: string; telegramUserId: string; username: string
   status: string; connectionStatus: string; dailyMessageLimit: number; messagesSentToday: number
-  totalMessagesSent: number; lastActivityAt: string; createdAt: string
+  totalMessagesSent: number; lastActivityAt: string; createdAt: string; hasSession: boolean
 }
 type ActivityItem = { id: string; message: string; createdAt: string }
+type MessageTemplate = { id: string; name: string; category: string; body: string }
 type User = { id: string; email: string; name: string; roles?: string[] }
 type Summary = { proxies: number; recipients: number; eligible: number; campaigns: number; scheduled: number; accounts: number; messagesSent: number | null }
 type Workspace = { proxies: ProxyEntry[]; recipients: Recipient[]; campaigns: Campaign[]; accounts: TelegramAccount[]; activity: ActivityItem[] }
 type ProxyInput = Pick<ProxyEntry, 'host' | 'port' | 'protocol' | 'country' | 'city'>
 type TelegramAccountInput = Pick<TelegramAccount, 'accountName' | 'phoneNumber'>
-type RecipientInput = Pick<Recipient, 'firstName' | 'lastName' | 'username' | 'country' | 'consent' | 'consentSource'>
-type CampaignInput = Omit<Pick<Campaign, 'name' | 'description' | 'recipientCount' | 'schedule'>, 'schedule'> & { schedule: string | null }
+type RecipientInput = Pick<Recipient, 'name' | 'phoneNumber'>
+type CampaignInput = {
+  name: string; description: string; message: string; recipientIds: string[]; accountId: string; scheduleAt: string
+}
 type Screen = 'Dashboard' | 'Telegram Accounts' | 'Proxies / Connection Settings' | 'Campaigns' | 'Recipients' | 'Warmup & Account Health' | 'Phone Checker' | 'Logs' | 'Inbox' | 'Agent Links' | 'Message Templates' | 'Reports' | 'Settings' | 'Users & Roles' | 'Activity History'
 type Dialog = 'proxy' | 'telegramAccount' | 'recipient' | 'campaign' | null
 
-const TODAY = new Date().toISOString().slice(0, 10)
 const emptyWorkspace: Workspace = { proxies: [], recipients: [], campaigns: [], accounts: [], activity: [] }
 const emptySummary: Summary = { proxies: 0, recipients: 0, eligible: 0, campaigns: 0, scheduled: 0, accounts: 0, messagesSent: null }
 const navGroups: { label: string; links: { label: Screen; icon: LucideIcon }[] }[] = [
@@ -66,6 +69,17 @@ function errorText(error: unknown) {
 function formatDate(value: string) {
   if (!value) return 'Not scheduled'
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(value))
+}
+
+function formatDateTime(value: string) {
+  if (!value) return 'Not scheduled'
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))
+}
+
+function localScheduleMinimum() {
+  const future = new Date(Date.now() + 60_000)
+  future.setMinutes(future.getMinutes() - future.getTimezoneOffset())
+  return future.toISOString().slice(0, 16)
 }
 
 function App() {
@@ -188,7 +202,7 @@ function App() {
   }
 
   function addRecipient(value: RecipientInput) {
-    return mutate(`Added recipient @${value.username}`, () =>
+    return mutate(`Added recipient ${value.name}`, () =>
       apiRequest('/api/recipients', { method: 'POST', body: jsonBody(value) }),
     )
   }
@@ -218,26 +232,27 @@ function App() {
   }
 
   function removeRecipient(recipient: Recipient) {
-    if (!window.confirm(`Remove ${recipient.username ? `@${recipient.username}` : recipient.firstName} from recipients?`)) return
-    void mutate(`Removed recipient ${recipient.username || recipient.firstName}`, () => apiRequest(`/api/recipients/${recipient.id}`, { method: 'DELETE' }))
+    if (!window.confirm(`Remove ${recipient.name} (${recipient.phoneNumber}) from recipients?`)) return
+    void mutate(`Removed recipient ${recipient.name}`, () => apiRequest(`/api/recipients/${recipient.id}`, { method: 'DELETE' }))
   }
 
   function changeConsent(recipient: Recipient, consent: boolean) {
-    void mutate(consent ? `Consent recorded for @${recipient.username}` : `Consent revoked for @${recipient.username}`, () =>
+    if (consent && !window.confirm(`Confirm that ${recipient.name} explicitly opted in to relevant Telegram messages before recording consent.`)) return
+    void mutate(consent ? `Consent recorded for ${recipient.name}` : `Consent revoked for ${recipient.name}`, () =>
       apiRequest(`/api/recipients/${recipient.id}/consent`, { method: 'PATCH', body: jsonBody({ consent, source: 'administrator action' }) }),
     )
   }
 
   function updateCampaign(campaign: Campaign, status: Campaign['status']) {
-    const apiStatus = status === 'Archived' ? 'archived' : 'draft'
+    const apiStatus = status.toLowerCase()
     void mutate(`Changed “${campaign.name}” to ${status.toLowerCase()}`, () =>
       apiRequest(`/api/campaigns/${campaign.id}/status`, { method: 'PATCH', body: jsonBody({ status: apiStatus }) }),
     )
   }
 
   function removeCampaign(campaign: Campaign) {
-    if (!window.confirm(`Delete campaign plan “${campaign.name}”?`)) return
-    void mutate(`Deleted campaign plan “${campaign.name}”`, () => apiRequest(`/api/campaigns/${campaign.id}`, { method: 'DELETE' }))
+    if (!window.confirm(`Delete campaign “${campaign.name}”? Any pending messages will be cancelled.`)) return
+    void mutate(`Deleted campaign “${campaign.name}”`, () => apiRequest(`/api/campaigns/${campaign.id}`, { method: 'DELETE' }))
   }
 
   function importProxies(file: File) {
@@ -288,27 +303,23 @@ function App() {
           if (lines.length < 2) throw new Error('The CSV must include a header row and at least one recipient.')
           const headers = parseCsvRow(lines[0]).map((header) => header.trim().toLowerCase())
           const index = (names: string[]) => headers.findIndex((header) => names.includes(header))
-          const firstIndex = index(['first_name', 'firstname', 'first name'])
-          const lastIndex = index(['last_name', 'lastname', 'last name'])
-          const usernameIndex = index(['username', 'telegram_username', 'telegram username'])
-          const countryIndex = index(['country'])
+          const nameIndex = index(['name', 'full_name', 'full name'])
+          const phoneIndex = index(['phone_number', 'phone', 'number'])
           const consentIndex = index(['consent', 'opt_in', 'opt-in', 'consent_status'])
-          if (usernameIndex < 0 || consentIndex < 0) throw new Error('CSV needs a username column and a consent/opt-in column.')
+          if (nameIndex < 0 || phoneIndex < 0) throw new Error('CSV needs name and phone_number columns. Add a consent column only for contacts with documented opt-in.')
           const seen = new Set<string>()
           const rows = lines.slice(1).flatMap((line) => {
             const cells = parseCsvRow(line)
-            const username = (cells[usernameIndex] ?? '').trim().replace(/^@/, '')
-            if (!username || seen.has(username.toLowerCase())) return []
-            seen.add(username.toLowerCase())
+            const name = (cells[nameIndex] ?? '').trim()
+            const phoneNumber = (cells[phoneIndex] ?? '').trim()
+            if (!name || !phoneNumber || seen.has(phoneNumber)) return []
+            seen.add(phoneNumber)
             const consent = ['true', 'yes', '1', 'opted-in', 'opted_in', 'consented'].includes((cells[consentIndex] ?? '').trim().toLowerCase())
             return [{
-              username, consent, consentSource: consent ? `CSV import: ${file.name}` : '',
-              firstName: firstIndex < 0 ? '' : (cells[firstIndex] ?? '').trim(),
-              lastName: lastIndex < 0 ? '' : (cells[lastIndex] ?? '').trim(),
-              country: countryIndex < 0 ? '' : (cells[countryIndex] ?? '').trim(),
+              name, phoneNumber, consent, consentSource: consent ? `CSV import: ${file.name}` : '',
             }]
           })
-          if (!rows.length) throw new Error('No valid usernames were found in this CSV.')
+          if (!rows.length) throw new Error('No valid name and phone number rows were found in this CSV.')
           const result = await apiRequest<{ imported: number; skipped: number }>('/api/recipients/import', {
             method: 'POST', body: jsonBody({ fileName: file.name, rows }),
           })
@@ -332,13 +343,13 @@ function App() {
   }
 
   function exportRecipients() {
-    const header = ['first_name', 'last_name', 'username', 'country', 'consent']
-    const rows = workspace.recipients.map((item) => [item.firstName, item.lastName, item.username, item.country, item.consent ? 'yes' : 'no'])
+    const header = ['name', 'phone_number', 'consent']
+    const rows = workspace.recipients.map((item) => [item.name, item.phoneNumber, item.consent ? 'yes' : 'no'])
     downloadFile('telecrm-recipients.csv', [header, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n'), 'text/csv')
   }
 
   const visibleRecipients = useMemo(() => workspace.recipients.filter((recipient) =>
-    [recipient.firstName, recipient.lastName, recipient.username, recipient.country].join(' ').toLowerCase().includes(query.toLowerCase()),
+    [recipient.name, recipient.phoneNumber].join(' ').toLowerCase().includes(query.toLowerCase()),
   ), [workspace.recipients, query])
 
   function renderContent() {
@@ -346,7 +357,7 @@ function App() {
     if (screen === 'Telegram Accounts') return <TelegramAccounts accounts={workspace.accounts} onAdd={() => setDialog('telegramAccount')} onRemove={removeTelegramAccount} onRefresh={refreshWorkspace} onToast={setToast} />
     if (screen === 'Proxies / Connection Settings') return <Proxies proxies={workspace.proxies} onAdd={() => setDialog('proxy')} onRemove={removeProxy} onCheck={checkProxy} onImport={importProxies} />
     if (screen === 'Recipients') return <Recipients recipients={visibleRecipients} total={totals.recipients} eligible={totals.eligible} query={query} setQuery={setQuery} onAdd={() => setDialog('recipient')} onImport={importRecipients} onExport={exportRecipients} onRemove={removeRecipient} onConsentChange={changeConsent} />
-    if (screen === 'Campaigns') return <Campaigns campaigns={workspace.campaigns} eligible={totals.eligible} onAdd={() => setDialog('campaign')} onUpdate={updateCampaign} onDelete={removeCampaign} />
+    if (screen === 'Campaigns') return <Campaigns campaigns={workspace.campaigns} recipients={workspace.recipients} accounts={workspace.accounts} onAdd={() => setDialog('campaign')} onUpdate={updateCampaign} onDelete={removeCampaign} />
     if (screen === 'Activity History' || screen === 'Logs') return <ActivityPage activity={workspace.activity} />
     if (screen === 'Settings') return <SettingsPage onExport={() => void exportWorkspace()} />
     if (screen === 'Warmup & Account Health' || screen === 'Phone Checker' || screen === 'Inbox'
@@ -377,7 +388,7 @@ function App() {
         <header className="topbar"><div className="breadcrumb"><button className="icon-button mobile-menu" aria-label="Open navigation" onClick={() => setMobileNavOpen(true)}><Menu size={19} /></button><span>Workspace</span><ChevronRight size={14} /><strong>{screen}</strong></div><div className="topbar-actions"><button className="command-search" onClick={() => { setScreen('Recipients'); window.setTimeout(() => document.getElementById('recipient-search')?.focus(), 0) }}><Search size={16} /><span>Find recipients</span><kbd><Command size={11} /> K</kbd></button><div className="top-avatar">{user?.name.slice(0, 1).toUpperCase() ?? 'A'}</div></div></header>
         <div className="page-wrap">{serverIssue && <div className="notice error-notice"><AlertTriangle size={17} /><span>{serverIssue}</span><button className="text-button" onClick={() => void refreshWorkspace()}>Retry</button></div>}{renderContent()}</div>
       </main>
-      {dialog && <FormDialog type={dialog} onClose={() => setDialog(null)} onProxy={addProxy} onTelegramAccount={addTelegramAccount} onRecipient={addRecipient} onCampaign={addCampaign} eligible={totals.eligible} />}
+      {dialog && <FormDialog type={dialog} onClose={() => setDialog(null)} onProxy={addProxy} onTelegramAccount={addTelegramAccount} onRecipient={addRecipient} onCampaign={addCampaign} recipients={workspace.recipients} accounts={workspace.accounts} />}
       {toast && <div className="toast"><Check size={16} />{toast}</div>}
     </div>
   )
@@ -391,14 +402,14 @@ function Dashboard({ name, workspace, totals, onNavigate, onExport, showSetup, o
     {showSetup && <div className="welcome-strip"><div className="welcome-icon"><Zap size={19} /></div><div className="welcome-copy"><strong>Your workspace is ready to set up</strong><span>Add consented recipients or configure an authorized connection.</span></div><button className="text-button" onClick={() => onNavigate('Recipients')}>Add recipients <ArrowUpRight size={15} /></button><button className="strip-close" aria-label="Dismiss setup message" onClick={onDismissSetup}><X size={16} /></button></div>}
     <div className="stats-grid">
       <StatCard label="Total recipients" value={totals.recipients} detail={`${totals.eligible} with recorded consent`} icon={ContactRound} color="blue" />
-      <StatCard label="Campaigns" value={totals.campaigns} detail={`${totals.scheduled} scheduled`} icon={Send} color="violet" />
+      <StatCard label="Campaigns" value={totals.campaigns} detail={`${totals.scheduled} queued or sending`} icon={Send} color="violet" />
       <StatCard label="Connections" value={totals.proxies} detail="Configured proxies" icon={Network} color="cyan" />
-      <StatCard label="Messages sent" value={totals.messagesSent ?? '—'} detail={totals.messagesSent === null ? 'No delivery integration connected' : 'Sent from connected accounts'} icon={MessageSquareText} color="green" />
+      <StatCard label="Messages sent" value={totals.messagesSent ?? '—'} detail={totals.messagesSent === null ? 'Connect a Telegram account' : 'Sent from connected accounts'} icon={MessageSquareText} color="green" />
     </div>
     <div className="content-grid dashboard-grid">
-      <section className="panel performance-panel"><div className="panel-heading"><div><h2>Campaign activity</h2><p>Campaign plans saved in this workspace</p></div><button className="button button-quiet" onClick={() => onNavigate('Campaigns')}>View campaigns <ChevronRight size={14} /></button></div>
-        {campaigns.length ? <div className="campaign-overview-list">{campaigns.map((campaign) => <div className="campaign-overview-row" key={campaign.id}><span className="campaign-symbol"><Send size={16} /></span><div className="campaign-overview-copy"><strong>{campaign.name}</strong><span>{campaign.recipientCount} consented recipients · {formatDate(campaign.schedule)}</span></div><StatusPill status={campaign.status} /></div>)}</div> : <EmptyState icon={BarChart3} title="No campaign activity yet" description="Create a plan for your consented audience. Campaign delivery is not enabled." action="Create campaign" onClick={() => onNavigate('Campaigns')} />}
-        <div className="chart-placeholder" aria-label="Delivery analytics unavailable until a delivery integration is configured"><div className="chart-lines"><span /><span /><span /><span /></div><div className="chart-empty"><BarChart3 size={19} /><span>Delivery analytics will appear only when a verified messaging integration is connected.</span></div></div>
+      <section className="panel performance-panel"><div className="panel-heading"><div><h2>Campaign activity</h2><p>Scheduled Telegram campaigns and delivery status</p></div><button className="button button-quiet" onClick={() => onNavigate('Campaigns')}>View campaigns <ChevronRight size={14} /></button></div>
+        {campaigns.length ? <div className="campaign-overview-list">{campaigns.map((campaign) => <div className="campaign-overview-row" key={campaign.id}><span className="campaign-symbol"><Send size={16} /></span><div className="campaign-overview-copy"><strong>{campaign.name}</strong><span>{campaign.sentCount}/{campaign.recipientCount} sent · {formatDateTime(campaign.schedule)}</span></div><StatusPill status={campaign.reviewRequired && ['Scheduled', 'Running', 'Paused'].includes(campaign.status) ? 'Review consent' : campaign.status} /></div>)}</div> : <EmptyState icon={BarChart3} title="No campaign activity yet" description="Schedule a message for selected recipients who have opted in." action="Create campaign" onClick={() => onNavigate('Campaigns')} />}
+        <div className="chart-placeholder" aria-label="Detailed delivery analytics are not implemented"><div className="chart-lines"><span /><span /><span /><span /></div><div className="chart-empty"><BarChart3 size={19} /><span>Detailed delivery analytics are not available yet.</span></div></div>
       </section>
       <section className="panel health-panel"><div className="panel-heading"><div><h2>Workspace health</h2><p>Database and setup overview</p></div><CircleHelp size={17} className="panel-heading-icon" /></div>
         <div className="health-score"><div className="health-ring"><span>Ready</span></div><div><strong>SQLite database connected</strong><span>Review actual account connection state and recent activity.</span></div></div>
@@ -547,7 +558,7 @@ function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast }: { a
 
   return <>
     <PageTitle eyebrow="CONNECTIONS" title="Telegram Accounts" description="Manage account records and review their connection status." action={<button className="button button-primary" onClick={onAdd}><Plus size={16} /> Add Account</button>} />
-    <div className="notice"><LockKeyhole size={16} /><span>Connect using Telegram API credentials configured locally. Login codes and two-step passwords are entered here but never stored. This module does not send campaign messages.</span></div>
+    <div className="notice"><LockKeyhole size={16} /><span>Connect using Telegram API credentials configured locally. Login codes and two-step passwords are entered here but never stored. Campaigns use these authenticated accounts with a conservative daily sending cap.</span></div>
     <div className="account-stats">
       <div><span>Total accounts</span><strong>{accounts.length}</strong></div>
       <div><span>Connected</span><strong className="green-text">{connected}</strong></div>
@@ -567,7 +578,7 @@ function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast }: { a
           <td><StatusPill status={account.status.replace(/_/g, ' ')} /></td>
           <td><StatusPill status={account.connectionStatus} /></td>
           <td>{account.messagesSentToday}</td>
-          <td>{account.dailyMessageLimit || '—'}</td>
+          <td>{account.dailyMessageLimit || 20}</td>
           <td>{account.totalMessagesSent}</td>
           <td><div className="row-actions">{account.connectionStatus === 'connected' ? <button className="small-action subtle" onClick={() => void disconnectAccount(account)}>Disconnect</button> : <button className="small-action subtle" onClick={() => void connectAccount(account)}>Connect</button>}<button className="icon-button danger-hover" aria-label={`Remove Telegram account ${account.accountName}`} title="Remove account record" onClick={() => onRemove(account)}><Trash2 size={15} /></button></div></td>
         </tr>)}
@@ -589,30 +600,39 @@ function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast }: { a
 
 function Recipients({ recipients, total, eligible, query, setQuery, onAdd, onImport, onExport, onRemove, onConsentChange }: { recipients: Recipient[]; total: number; eligible: number; query: string; setQuery: (value: string) => void; onAdd: () => void; onImport: (file: File) => void; onExport: () => void; onRemove: (recipient: Recipient) => void; onConsentChange: (recipient: Recipient, consent: boolean) => void }) {
   return <>
-    <PageTitle eyebrow="AUDIENCE" title="Recipients" description="Manage contact records, consent evidence, and suppression." action={<button className="button button-primary" onClick={onAdd}><Plus size={16} /> Add recipient</button>} />
+    <PageTitle eyebrow="AUDIENCE" title="Recipients" description="Add a name and phone number, then record verified opt-in separately." action={<button className="button button-primary" onClick={onAdd}><Plus size={16} /> Add recipient</button>} />
     <div className="mini-stats"><div><span>Total recipients</span><strong>{total}</strong></div><div><span>Eligible for plans</span><strong className="green-text">{eligible}</strong></div><div><span>Not eligible / suppressed</span><strong className="muted-value">{total - eligible}</strong></div></div>
     <div className="panel table-panel">
       <div className="list-toolbar"><div className="search-field"><Search size={16} /><input id="recipient-search" placeholder="Search recipients..." value={query} onChange={(event) => setQuery(event.target.value)} /><kbd>⌘ K</kbd></div><div className="toolbar-actions"><label className="button button-secondary file-button"><ArrowDownToLine size={15} /> Import CSV<input type="file" accept=".csv,text/csv" onChange={(event) => { const file = event.target.files?.[0]; if (file) onImport(file); event.currentTarget.value = '' }} /></label><button className="button button-secondary" onClick={onExport}><ArrowUpRight size={15} /> Export</button></div></div>
-      <div className="table-scroll"><table><thead><tr><th>RECIPIENT</th><th>TELEGRAM USERNAME</th><th>COUNTRY</th><th>CONSENT</th><th>DATE ADDED</th><th /></tr></thead><tbody>
-        {recipients.map((recipient) => <tr key={recipient.id}><td><div className="recipient-cell"><div className="recipient-avatar">{(recipient.firstName || recipient.username || '?').slice(0, 1).toUpperCase()}</div><div><strong>{[recipient.firstName, recipient.lastName].filter(Boolean).join(' ') || 'Unnamed recipient'}</strong><span>Contact</span></div></div></td><td>{recipient.username ? `@${recipient.username}` : <span className="muted">—</span>}</td><td>{recipient.country || <span className="muted">—</span>}</td><td><div className="consent-cell"><StatusPill status={recipient.consent ? 'Opted in' : 'No consent'} /><button className="consent-action" onClick={() => onConsentChange(recipient, !recipient.consent)}>{recipient.consent ? 'Revoke' : 'Record'}</button></div></td><td>{formatDate(recipient.addedAt)}</td><td><button className="icon-button danger-hover" aria-label={`Remove ${recipient.username || recipient.firstName}`} title="Remove recipient" onClick={() => onRemove(recipient)}><Trash2 size={15} /></button></td></tr>)}
+      <div className="table-scroll"><table><thead><tr><th>NAME</th><th>PHONE NUMBER</th><th>CONSENT</th><th>DATE ADDED</th><th /></tr></thead><tbody>
+        {recipients.map((recipient) => <tr key={recipient.id}><td><div className="recipient-cell"><div className="recipient-avatar">{recipient.name.slice(0, 1).toUpperCase()}</div><div><strong>{recipient.name}</strong><span>Contact</span></div></div></td><td>{recipient.phoneNumber}</td><td><div className="consent-cell"><StatusPill status={recipient.consent ? 'Opted in' : 'No consent'} /><button className="consent-action" onClick={() => onConsentChange(recipient, !recipient.consent)}>{recipient.consent ? 'Revoke' : 'Record opt-in'}</button></div></td><td>{formatDate(recipient.addedAt)}</td><td><button className="icon-button danger-hover" aria-label={`Remove ${recipient.name}`} title="Remove recipient" onClick={() => onRemove(recipient)}><Trash2 size={15} /></button></td></tr>)}
       </tbody></table></div>
-      {!recipients.length && <EmptyState icon={ContactRound} title={query ? 'No recipients found' : 'Your audience starts here'} description={query ? 'Try another search.' : 'Add a recipient or import a CSV with username and consent columns.'} action={!query ? 'Add recipient' : undefined} onClick={onAdd} />}
+      {!recipients.length && <EmptyState icon={ContactRound} title={query ? 'No recipients found' : 'Your audience starts here'} description={query ? 'Try another search.' : 'Add a recipient or import a CSV with name and phone_number columns.'} action={!query ? 'Add recipient' : undefined} onClick={onAdd} />}
       <TableFooter shown={recipients.length} total={total} label="recipients" />
     </div>
-    <p className="helper-text"><ShieldCheck size={14} /> Consent withdrawals are recorded and added to the global suppression list.</p>
+    <p className="helper-text"><ShieldCheck size={14} /> New contacts cannot receive campaigns until you record verified opt-in. Consent withdrawals are suppressed by phone number.</p>
   </>
 }
 
-function Campaigns({ campaigns, eligible, onAdd, onUpdate, onDelete }: { campaigns: Campaign[]; eligible: number; onAdd: () => void; onUpdate: (campaign: Campaign, status: Campaign['status']) => void; onDelete: (campaign: Campaign) => void }) {
+function Campaigns({ campaigns, recipients, accounts, onAdd, onUpdate, onDelete }: { campaigns: Campaign[]; recipients: Recipient[]; accounts: TelegramAccount[]; onAdd: () => void; onUpdate: (campaign: Campaign, status: Campaign['status']) => void; onDelete: (campaign: Campaign) => void }) {
+  const eligible = recipients.filter((recipient) => recipient.consent && recipient.phoneNumber)
+  const sendAccounts = accounts.filter((account) => account.hasSession && account.status === 'active' && account.connectionStatus === 'connected')
   return <>
-    <PageTitle eyebrow="MESSAGING WORKSPACE" title="Campaigns" description="Plan campaigns for your consented audience. Campaign delivery is not enabled." action={<button className="button button-primary" onClick={onAdd}><Plus size={16} /> Create campaign</button>} />
-    <div className="notice"><ShieldCheck size={16} /><span>Plans use the current consented, unsuppressed audience. Individual inbox replies are separate; bulk campaign delivery is not configured.</span></div>
-    <div className="mini-stats"><div><span>All campaigns</span><strong>{campaigns.length}</strong></div><div><span>Scheduled plans</span><strong className="blue-text">{campaigns.filter((campaign) => campaign.status === 'Scheduled').length}</strong></div><div><span>Eligible recipients</span><strong className="green-text">{eligible}</strong></div></div>
-    <div className="panel table-panel"><div className="table-topline"><div><strong>Campaign plans</strong><span>Plans requiring a consent review cannot be treated as eligible.</span></div><div className="filter-button"><SlidersHorizontal size={15} /> Planning records</div></div>
-      <div className="table-scroll"><table><thead><tr><th>CAMPAIGN</th><th>RECIPIENTS</th><th>SCHEDULE</th><th>STATUS</th><th>CREATED</th><th>ACTIONS</th></tr></thead><tbody>
-        {campaigns.map((campaign) => <tr key={campaign.id}><td><div className="campaign-name"><span className="campaign-symbol"><Send size={15} /></span><div><strong>{campaign.name}</strong><span>{campaign.description || 'No description'}</span></div></div></td><td>{campaign.recipientCount}</td><td>{formatDate(campaign.schedule)}</td><td><StatusPill status={campaign.status} /></td><td>{formatDate(campaign.createdAt)}</td><td><div className="row-actions">{campaign.status !== 'Archived' && <button className="small-action subtle" onClick={() => onUpdate(campaign, 'Archived')}>Archive</button>}{campaign.status === 'Archived' && <button className="small-action subtle" onClick={() => onUpdate(campaign, 'Draft')}>Restore</button>}<button className="icon-button danger-hover" aria-label={`Delete ${campaign.name}`} title="Delete campaign plan" onClick={() => onDelete(campaign)}><Trash2 size={14} /></button></div></td></tr>)}
+    <PageTitle eyebrow="MESSAGING WORKSPACE" title="Campaigns" description="Schedule Telegram messages for a selected, opted-in audience." action={<button className="button button-primary" onClick={onAdd} disabled={!eligible.length || !sendAccounts.length}><Plus size={16} /> Schedule campaign</button>} />
+    <div className="notice"><ShieldCheck size={16} /><span>Only selected contacts with current opt-in and no suppression are sent. Telegram must resolve each phone number to a reachable account. Sending is limited to 20 messages per account per day (or the account’s lower configured limit); remaining contacts continue on later days.</span></div>
+    {!sendAccounts.length && <div className="notice"><Bot size={16} /><span>Connect a Telegram account before scheduling a campaign.</span></div>}
+    <div className="mini-stats"><div><span>All campaigns</span><strong>{campaigns.length}</strong></div><div><span>Scheduled</span><strong className="blue-text">{campaigns.filter((campaign) => ['Scheduled', 'Running', 'Paused'].includes(campaign.status)).length}</strong></div><div><span>Eligible recipients</span><strong className="green-text">{eligible.length}</strong></div></div>
+    <div className="panel table-panel"><div className="table-topline"><div><strong>Scheduled campaigns</strong><span>Messages are sent automatically at the selected time. Pause or cancel before delivery if needed.</span></div><div className="filter-button"><SlidersHorizontal size={15} /> Delivery queue</div></div>
+      <div className="table-scroll"><table><thead><tr><th>CAMPAIGN</th><th>SENT / FAILED</th><th>SCHEDULE</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>
+        {campaigns.map((campaign) => {
+          const retryableCancelled = campaign.status === 'Cancelled'
+            && campaign.failedCount > 0
+            && campaign.lastFailure.startsWith('Reconnect the selected Telegram account')
+            && campaign.lastFailure.includes('No message was sent.')
+          return <tr key={campaign.id}><td><div className="campaign-name"><span className="campaign-symbol"><Send size={15} /></span><div><strong>{campaign.name}</strong><span>{campaign.lastFailure || campaign.description || `${campaign.recipientCount} selected recipient(s)`}</span></div></div></td><td>{campaign.sentCount} / {campaign.failedCount} of {campaign.recipientCount}</td><td>{formatDateTime(campaign.schedule)}</td><td><StatusPill status={campaign.reviewRequired && ['Scheduled', 'Running', 'Paused'].includes(campaign.status) ? 'Review consent' : campaign.status} /></td><td><div className="row-actions">{['Scheduled', 'Running'].includes(campaign.status) && <button className="small-action subtle" onClick={() => onUpdate(campaign, 'Paused')}>Pause</button>}{campaign.status === 'Paused' && <button className="small-action subtle" onClick={() => onUpdate(campaign, 'Scheduled')}>Resume</button>}{retryableCancelled && <button className="small-action subtle" onClick={() => onUpdate(campaign, 'Scheduled')}>Retry unsent</button>}{['Scheduled', 'Running', 'Paused'].includes(campaign.status) && <button className="small-action subtle" onClick={() => onUpdate(campaign, 'Cancelled')}>Cancel</button>}<button className="icon-button danger-hover" aria-label={`Delete ${campaign.name}`} title="Delete campaign" onClick={() => onDelete(campaign)}><Trash2 size={14} /></button></div></td></tr>
+        })}
       </tbody></table></div>
-      {!campaigns.length && <EmptyState icon={Send} title="No campaign plans yet" description="Create a plan to organize your opted-in audience." action="Create campaign" onClick={onAdd} />}
+      {!campaigns.length && <EmptyState icon={Send} title="No campaigns yet" description="Select opted-in recipients, write a message, choose a Telegram account, and schedule delivery." action="Schedule campaign" onClick={onAdd} />}
       <TableFooter shown={campaigns.length} total={campaigns.length} label="campaigns" />
     </div>
   </>
@@ -651,10 +671,27 @@ function TableFooter({ shown, total, label }: { shown: number; total: number; la
   return <div className="table-footer"><span>Showing {shown} of {total} {label}</span><div><button className="pagination-button" disabled aria-label="Previous page"><ChevronLeft size={15} /></button><button className="pagination-button" disabled aria-label="Next page"><ChevronRight size={15} /></button></div></div>
 }
 
-function FormDialog({ type, onClose, onProxy, onTelegramAccount, onRecipient, onCampaign, eligible }: { type: Exclude<Dialog, null>; onClose: () => void; onProxy: (value: ProxyInput) => Promise<string>; onTelegramAccount: (value: TelegramAccountInput) => Promise<string>; onRecipient: (value: RecipientInput) => Promise<string>; onCampaign: (value: CampaignInput) => Promise<string>; eligible: number }) {
+function FormDialog({ type, onClose, onProxy, onTelegramAccount, onRecipient, onCampaign, recipients, accounts }: { type: Exclude<Dialog, null>; onClose: () => void; onProxy: (value: ProxyInput) => Promise<string>; onTelegramAccount: (value: TelegramAccountInput) => Promise<string>; onRecipient: (value: RecipientInput) => Promise<string>; onCampaign: (value: CampaignInput) => Promise<string>; recipients: Recipient[]; accounts: TelegramAccount[] }) {
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
-  const title = { proxy: 'Add proxy connection', telegramAccount: 'Add Telegram account', recipient: 'Add recipient', campaign: 'Create campaign plan' }[type]
+  const [selectedRecipientIds, setSelectedRecipientIds] = useState<string[]>([])
+  const [templates, setTemplates] = useState<MessageTemplate[]>([])
+  const [templateLoadError, setTemplateLoadError] = useState('')
+  const [messageMode, setMessageMode] = useState<'custom' | 'template'>('custom')
+  const [selectedTemplateId, setSelectedTemplateId] = useState('')
+  const [customMessage, setCustomMessage] = useState('')
+  const eligibleRecipients = recipients.filter((recipient) => recipient.consent && recipient.phoneNumber)
+  const sendAccounts = accounts.filter((account) => account.hasSession && account.status === 'active' && account.connectionStatus === 'connected')
+  const selectedTemplate = templates.find((template) => template.id === selectedTemplateId)
+  useEffect(() => {
+    if (type !== 'campaign') return
+    let active = true
+    apiRequest<MessageTemplate[]>('/api/message-templates')
+      .then((data) => { if (active) setTemplates(data) })
+      .catch((cause: unknown) => { if (active) setTemplateLoadError(errorText(cause)) })
+    return () => { active = false }
+  }, [type])
+  const title = { proxy: 'Add proxy connection', telegramAccount: 'Add Telegram account', recipient: 'Add recipient', campaign: 'Schedule Telegram campaign' }[type]
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setError('')
@@ -677,35 +714,63 @@ function FormDialog({ type, onClose, onProxy, onTelegramAccount, onRecipient, on
       setSaving(false)
       if (result) { setError(result); return }
     } else if (type === 'recipient') {
-      const username = value('username').replace(/^@/, '')
-      const consent = data.get('consent') === 'on'
-      if (!username) { setError('A Telegram username is required.'); return }
-      if (consent && !value('consentSource')) { setError('Enter how the opt-in was documented.'); return }
+      const name = value('name')
+      const phoneNumber = value('phoneNumber')
+      if (!name) { setError('Name is required.'); return }
+      if (!/^\+[1-9]\d{6,14}$/.test(phoneNumber)) { setError('Use an international phone number such as +15551234567.'); return }
       setSaving(true)
-      const result = await onRecipient({ firstName: value('firstName'), lastName: value('lastName'), username, country: value('country'), consent, consentSource: value('consentSource') })
+      const result = await onRecipient({ name, phoneNumber })
       setSaving(false)
       if (result) { setError(result); return }
     } else {
       const name = value('name')
-      const recipientCount = Number(value('recipientCount'))
+      const message = messageMode === 'template' ? selectedTemplate?.body ?? '' : value('message')
       if (!name) { setError('Campaign name is required.'); return }
-      if (!Number.isInteger(recipientCount) || recipientCount < 1 || recipientCount > eligible) { setError(`Choose between 1 and ${eligible} eligible recipients.`); return }
+      if (!value('accountId')) { setError('Choose an authenticated Telegram account.'); return }
+      if (!selectedRecipientIds.length) { setError('Select at least one eligible recipient.'); return }
+      if (messageMode === 'template' && !selectedTemplate) { setError('Choose a saved message template.'); return }
+      if (!message) { setError('Enter the campaign message.'); return }
+      if (message.length > 4096) { setError('Telegram campaign messages must be 4096 characters or fewer.'); return }
+      const scheduleAt = new Date(value('scheduleAt'))
+      if (!Number.isFinite(scheduleAt.getTime()) || scheduleAt.getTime() <= Date.now()) {
+        setError('Choose a future schedule time.')
+        return
+      }
+      if (!window.confirm(`Schedule "${name}" to send to ${selectedRecipientIds.length} opted-in recipient(s) at ${formatDateTime(scheduleAt.toISOString())}? Telegram will resolve each phone number at delivery time.`)) return
       setSaving(true)
-      const result = await onCampaign({ name, description: value('description'), recipientCount, schedule: value('schedule') || null })
+      const result = await onCampaign({
+        name,
+        description: value('description'),
+        message,
+        recipientIds: selectedRecipientIds,
+        accountId: value('accountId'),
+        scheduleAt: scheduleAt.toISOString(),
+      })
       setSaving(false)
       if (result) { setError(result); return }
     }
     onClose()
   }
   return <div className="dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
-    <div className="dialog-heading"><div><h2 id="dialog-title">{title}</h2><p>Saved in the local SQLite workspace.</p></div><button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button></div>
+    <div className="dialog-heading"><div><h2 id="dialog-title">{title}</h2><p>{type === 'campaign' ? 'Delivery begins automatically at the scheduled time.' : 'Saved in the local SQLite workspace.'}</p></div><button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button></div>
     <form onSubmit={(event) => void submit(event)}>
       {type === 'proxy' && <div className="form-grid"><label className="field full">Host or IP address<input name="host" required maxLength={255} placeholder="proxy.example.com" autoFocus /></label><label className="field">Port<input name="port" type="number" min="1" max="65535" required placeholder="1080" /></label><label className="field">Protocol<select name="protocol" defaultValue="SOCKS5"><option>SOCKS5</option><option>HTTP</option><option>HTTPS</option></select></label><label className="field">City<input name="city" maxLength={100} placeholder="Optional" /></label><label className="field">Country<input name="country" maxLength={100} placeholder="Optional" /></label></div>}
-      {type === 'telegramAccount' && <div className="form-grid"><label className="field full">Account name<input name="accountName" required maxLength={120} placeholder="e.g. Test account" autoFocus /></label><label className="field full">Phone number<input name="phoneNumber" type="tel" required maxLength={16} placeholder="+15551234567" /><small>Use international format. After saving, choose Connect to request a Telegram login code. Campaign messages are not sent.</small></label></div>}
-      {type === 'recipient' && <div className="form-grid"><label className="field">First name<input name="firstName" maxLength={120} placeholder="First name" autoFocus /></label><label className="field">Last name<input name="lastName" maxLength={120} placeholder="Last name" /></label><label className="field full">Telegram username<input name="username" required maxLength={64} placeholder="@username" /></label><label className="field full">Country<input name="country" maxLength={100} placeholder="Optional" /></label><label className="field full">Consent source<input name="consentSource" maxLength={500} placeholder="Required when opted in (e.g. form submission)" /></label><label className="consent-check"><input name="consent" type="checkbox" /><span><strong>Documented opt-in received</strong><small>Check only when the recipient explicitly consented to relevant communications.</small></span></label></div>}
-      {type === 'campaign' && <div className="form-grid"><label className="field full">Campaign name<input name="name" required maxLength={200} placeholder="e.g. Product update" autoFocus /></label><label className="field full">Description<textarea name="description" rows={3} maxLength={5000} placeholder="Purpose and audience context" /></label><label className="field full">Consented recipients to include<input name="recipientCount" type="number" min="1" max={eligible} required placeholder={`Up to ${eligible}`} /><small>Only {eligible} recipient(s) are currently eligible.</small></label><label className="field full">Schedule date<input name="schedule" type="date" min={TODAY} /><small>Scheduling creates a plan only; it does not send messages.</small></label></div>}
+      {type === 'telegramAccount' && <div className="form-grid"><label className="field full">Account name<input name="accountName" required maxLength={120} placeholder="e.g. Test account" autoFocus /></label><label className="field full">Phone number<input name="phoneNumber" type="tel" required maxLength={16} placeholder="+15551234567" /><small>Use international format. After saving, choose Connect to request a Telegram login code.</small></label></div>}
+      {type === 'recipient' && <div className="form-grid"><label className="field full">Name<input name="name" required maxLength={120} placeholder="Recipient name" autoFocus /></label><label className="field full">Phone number<input name="phoneNumber" type="tel" required maxLength={20} placeholder="+15551234567" /><small>Use international format. New contacts are not eligible for campaigns until opt-in is recorded separately.</small></label></div>}
+      {type === 'campaign' && <div className="form-grid">
+        <label className="field full">Campaign name<input name="name" required maxLength={200} placeholder="e.g. Product update" autoFocus /></label>
+        <label className="field full">Message source<select value={messageMode} onChange={(event) => setMessageMode(event.target.value as 'custom' | 'template')}><option value="custom">Custom message</option><option value="template" disabled={!templates.some((template) => template.body.length <= 4096)}>Saved template</option></select>{templateLoadError && <small>Could not load templates: {templateLoadError}</small>}</label>
+        {messageMode === 'template' && <label className="field full">Choose template<select value={selectedTemplateId} onChange={(event) => setSelectedTemplateId(event.target.value)} required><option value="" disabled>Select a saved template</option>{templates.map((template) => <option value={template.id} key={template.id} disabled={template.body.length > 4096}>{template.name}{template.category ? ` · ${template.category}` : ''}{template.body.length > 4096 ? ' · too long for Telegram' : ''}</option>)}</select>{!templates.length && <small>No saved templates yet. Create one in Message Templates or use a custom message.</small>}</label>}
+        <label className="field full">Message<textarea name="message" rows={5} maxLength={4096} required={messageMode === 'custom'} readOnly={messageMode === 'template'} value={messageMode === 'template' ? selectedTemplate?.body ?? '' : customMessage} onChange={(event) => setCustomMessage(event.target.value)} placeholder={messageMode === 'template' ? 'Choose a saved template to preview its message.' : 'Write the Telegram message to send.'} />{messageMode === 'template' && <small>The selected template text is copied into this campaign. Later template edits will not change scheduled campaigns.</small>}</label>
+        <label className="field full">Telegram account<select name="accountId" required defaultValue=""><option value="" disabled>Select authenticated account</option>{sendAccounts.map((account) => <option value={account.id} key={account.id}>{account.accountName} · {account.phoneNumber}</option>)}</select></label>
+        <div className="field full"><span className="field-label">Selected recipients ({selectedRecipientIds.length}/{eligibleRecipients.length})</span><div className="recipient-picker-actions"><button type="button" className="small-action subtle" onClick={() => setSelectedRecipientIds(eligibleRecipients.map((recipient) => recipient.id))}>Select all eligible</button><button type="button" className="small-action subtle" onClick={() => setSelectedRecipientIds([])}>Clear</button></div>
+          <div className="recipient-picker">{eligibleRecipients.map((recipient) => <label className="recipient-picker-item" key={recipient.id}><input type="checkbox" checked={selectedRecipientIds.includes(recipient.id)} onChange={(event) => setSelectedRecipientIds((current) => event.target.checked ? [...current, recipient.id] : current.filter((id) => id !== recipient.id))} /><span><strong>{recipient.name}</strong><small>{recipient.phoneNumber}</small></span></label>)}</div>
+          {!eligibleRecipients.length && <small>No recipients currently have recorded consent and an international phone number.</small>}
+        </div>
+        <label className="field full">Schedule date and time<input name="scheduleAt" type="datetime-local" required min={localScheduleMinimum()} /><small>Times use your browser’s local time. Messages are sent at a maximum of 20 per account per day.</small></label>
+      </div>}
       {error && <div className="form-error"><AlertTriangle size={15} />{error}</div>}
-      <div className="dialog-actions"><button type="button" className="button button-secondary" onClick={onClose} disabled={saving}>Cancel</button><button type="submit" className="button button-primary" disabled={saving}>{saving ? 'Saving…' : type === 'proxy' ? 'Add connection' : type === 'telegramAccount' ? 'Add account' : type === 'recipient' ? 'Save recipient' : 'Save campaign'}</button></div>
+      <div className="dialog-actions"><button type="button" className="button button-secondary" onClick={onClose} disabled={saving}>Cancel</button><button type="submit" className="button button-primary" disabled={saving}>{saving ? 'Saving…' : type === 'proxy' ? 'Add connection' : type === 'telegramAccount' ? 'Add account' : type === 'recipient' ? 'Save recipient' : 'Schedule campaign'}</button></div>
     </form>
   </section></div>
 }

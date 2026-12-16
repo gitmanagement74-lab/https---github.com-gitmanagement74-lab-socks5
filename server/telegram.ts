@@ -8,6 +8,7 @@ import { pool } from './db.js'
 const SESSION_KEY_VERSION = 'aes-256-gcm-v1'
 const LOGIN_TTL_MS = 10 * 60 * 1000
 const PROXY_ROUTE_CHECK_TIMEOUT_MS = 90_000
+export const TELEGRAM_RECONNECT_REQUIRED = 'Reconnect the selected Telegram account before campaign delivery. No message was sent.'
 const pendingLogins = new Map<string, {
   client: TelegramClient
   phoneNumber: string
@@ -40,7 +41,6 @@ function createClient(session = '') {
   const transport = telegramTransport()
   return new TelegramClient(new StringSession(session), apiId, apiHash, {
     connectionRetries: 2,
-    requestRetries: 1,
     timeout: 15,
     autoReconnect: false,
     ...(transport ? { transport } : {}),
@@ -51,6 +51,7 @@ function telegramTransportError(error: unknown) {
   const code = error instanceof Error && 'code' in error && typeof error.code === 'string'
     ? error.code
     : undefined
+  const timedOut = error instanceof Error && /timed out after \d+s/i.test(error.message)
 
   if (error instanceof Error && error.name === 'ProxyRejectedError') {
     return new TelegramIntegrationError(502, 'The proxy rejected Telegram’s CONNECT request. Check that it allows TCP connections to Telegram data centers on port 443 and that its credentials are valid.')
@@ -59,7 +60,14 @@ function telegramTransportError(error: unknown) {
     return new TelegramIntegrationError(502, 'The connection through the configured proxy was reset during Telegram’s MTProto handshake (ECONNRESET). The proxy provider or route to Telegram may be closing it; ask the provider whether this endpoint allows Telegram MTProto over TCP 443. API credentials have not yet been checked.')
   }
   if (code === 'ETIMEDOUT' || code === 'ESOCKETTIMEDOUT') {
-    return new TelegramIntegrationError(504, 'Timed out connecting to Telegram through the configured proxy. Check that the provider supports Telegram MTProto over TCP 443.')
+    return new TelegramIntegrationError(504, env.TELEGRAM_PROXY_URL
+      ? 'Timed out connecting to Telegram through the configured proxy. Check that the provider supports Telegram MTProto over TCP 443.'
+      : 'Timed out connecting directly to Telegram. No TELEGRAM_PROXY_URL is configured, so TeleCRM is using this PC’s network route. Connect NordVPN on this PC and ensure Node.js traffic is included, or configure a Telegram-compatible proxy. No login code was requested.')
+  }
+  if (timedOut) {
+    return new TelegramIntegrationError(504, env.TELEGRAM_PROXY_URL
+      ? 'The Telegram data-center connection timed out through the configured proxy. Check that the provider allows Telegram MTProto over TCP 443.'
+      : 'The direct connection to a Telegram data center timed out. No TELEGRAM_PROXY_URL is configured, so TeleCRM is using this PC’s network route. Connect NordVPN on this PC and ensure Node.js traffic is included, or configure a Telegram-compatible proxy. No login code was requested.')
   }
   if (code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH') {
     return new TelegramIntegrationError(502, `Could not reach Telegram through the configured proxy (${code}). Check the proxy endpoint and its Telegram route support.`)
@@ -244,9 +252,21 @@ function telegramError(error: unknown) {
   if (error instanceof Error && /PHONE_NUMBER_UNOCCUPIED|AUTH_SIGN_UP_REQUIRED/i.test(error.message)) {
     return new TelegramIntegrationError(400, 'This phone number is not registered with Telegram. Account sign-up is not supported here.')
   }
+  if (error instanceof Error && 'errorMessage' in error && typeof error.errorMessage === 'string') {
+    const code = error.errorMessage
+    if (/^(API_ID_INVALID|API_HASH_INVALID|CONNECTION_API_ID_INVALID)$/.test(code)) {
+      return new TelegramIntegrationError(503, 'Telegram rejected the configured API ID/hash. Verify that both values belong to the same app at my.telegram.org, and replace any credentials that were exposed.')
+    }
+    if (code === 'API_ID_PUBLISHED_FLOOD') {
+      return new TelegramIntegrationError(429, 'Telegram is limiting this published API ID. Replace the exposed API credentials and try again later.')
+    }
+    if (/^[A-Z][A-Z0-9_]{0,79}$/.test(code)) {
+      return new TelegramIntegrationError(502, `Telegram rejected the login request (${code}).`)
+    }
+  }
   const transportError = telegramTransportError(error)
   if (transportError) return transportError
-  return new TelegramIntegrationError(502, 'Telegram authentication failed. Check the credentials and try again.')
+  return new TelegramIntegrationError(502, 'Telegram could not complete the login request. Check the phone number and Telegram API configuration.')
 }
 
 async function clearPending(accountId: string) {
@@ -261,8 +281,12 @@ export async function connectSavedTelegramAccount(accountId: string) {
   credentials()
   const connected = connectedClients.get(accountId)
   if (connected) {
-    const user = await connected.getMe().catch((error: unknown) => { throw telegramError(error) })
-    return { telegramUserId: user.id.toString(), username: user.username ?? '' }
+    if (connected.connected) {
+      const user = await connected.getMe().catch((error: unknown) => { throw telegramError(error) })
+      return { telegramUserId: user.id.toString(), username: user.username ?? '' }
+    }
+    connectedClients.delete(accountId)
+    await connected.disconnect().catch((error: unknown) => console.error('Could not close stale Telegram connection:', error))
   }
   const stored = await pool.query<{ encrypted_session: Uint8Array; encryption_key_version: string }>(
     'SELECT encrypted_session, encryption_key_version FROM telegram_account_sessions WHERE account_id = $1',
@@ -279,6 +303,40 @@ export async function connectSavedTelegramAccount(accountId: string) {
   } catch (error) {
     await client.disconnect().catch((disconnectError: unknown) => console.error('Could not close Telegram connection:', disconnectError))
     throw telegramError(error)
+  }
+}
+
+export async function restorePreviouslyConnectedTelegramAccounts() {
+  const { rows } = await pool.query<{ id: string }>(
+    `SELECT a.id FROM telegram_accounts a
+     JOIN telegram_account_sessions s ON s.account_id = a.id
+     WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.connection_status = 'connected'
+     ORDER BY a.created_at`,
+  )
+  for (const { id } of rows) {
+    try {
+      const restored = await connectSavedTelegramAccount(id)
+      if (!restored) throw new Error('No saved Telegram session was available.')
+      await pool.query(
+        `UPDATE telegram_accounts SET telegram_user_id = $2, username = $3, status = 'active',
+           connection_status = 'connected', last_activity_at = now(), updated_at = now()
+         WHERE id = $1 AND deleted_at IS NULL`,
+        [id, restored.telegramUserId, restored.username || null],
+      )
+    } catch (error) {
+      console.error(`Could not restore saved Telegram session for account ${id}:`, error)
+      await pool.query(
+        `UPDATE telegram_accounts SET status = 'inactive', connection_status = 'disconnected', updated_at = now()
+         WHERE id = $1 AND deleted_at IS NULL`,
+        [id],
+      )
+      await pool.query(
+        `UPDATE campaigns SET status = 'paused', updated_at = now()
+         WHERE status IN ('scheduled', 'running')
+           AND id IN (SELECT campaign_id FROM campaign_accounts WHERE account_id = $1)`,
+        [id],
+      )
+    }
   }
 }
 
@@ -365,6 +423,69 @@ export async function sendTelegramInboxMessage(accountId: string, peerId: string
     return {
       id: String(message.id),
       body: message.text ?? body,
+      sentAt: messageTimestamp(message.date),
+    }
+  } catch (error) {
+    throw telegramError(error)
+  }
+}
+
+export async function sendTelegramCampaignMessage(
+  accountId: string,
+  recipient: { id: string; phoneNumber: string; name: string },
+  body: string,
+) {
+  let client = connectedClients.get(accountId)
+  if (!client?.connected) {
+    let restored: Awaited<ReturnType<typeof connectSavedTelegramAccount>>
+    try {
+      restored = await connectSavedTelegramAccount(accountId)
+    } catch (error) {
+      console.error(`Could not restore Telegram account ${accountId} before campaign delivery:`, error)
+      throw new TelegramIntegrationError(409, TELEGRAM_RECONNECT_REQUIRED)
+    }
+    client = connectedClients.get(accountId)
+    if (!restored || !client?.connected) {
+      throw new TelegramIntegrationError(409, TELEGRAM_RECONNECT_REQUIRED)
+    }
+  }
+  if (!client?.connected) {
+    throw new TelegramIntegrationError(409, TELEGRAM_RECONNECT_REQUIRED)
+  }
+  try {
+    const clientId = Date.now()
+    const imported = await client.importContacts([{
+      clientId,
+      phone: recipient.phoneNumber,
+      firstName: recipient.name,
+    }])
+    const importedContact = imported.imported.find((contact) => contact.clientId.toString() === String(clientId))
+    const user = importedContact
+      ? imported.users.find((candidate) => candidate.id.toString() === importedContact.userId.toString())
+      : undefined
+    if (!(user instanceof Api.User)) {
+      throw new TelegramIntegrationError(422, 'Telegram could not resolve this phone number to a reachable account. No message was sent.')
+    }
+
+    const duplicate = await pool.query<{ id: string }>(
+      `SELECT id FROM recipients
+       WHERE telegram_user_id = $1 AND id != $2 AND deleted_at IS NULL
+       LIMIT 1`,
+      [user.id.toString(), recipient.id],
+    )
+    if (duplicate.rows[0]) {
+      throw new TelegramIntegrationError(409, 'This Telegram account is already linked to another recipient record. No message was sent.')
+    }
+    await pool.query(
+      `UPDATE recipients SET telegram_user_id = $2, updated_at = now()
+       WHERE id = $1 AND deleted_at IS NULL`,
+      [recipient.id, user.id.toString()],
+    )
+
+    const message = await client.sendMessage(user, { message: body })
+    return {
+      telegramMessageId: String(message.id),
+      telegramUserId: user.id.toString(),
       sentAt: messageTimestamp(message.date),
     }
   } catch (error) {

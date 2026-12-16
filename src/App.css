@@ -237,6 +237,15 @@ th:last-child,td:last-child { padding-right: 14px; }
 .field input::placeholder,.field textarea::placeholder { color: #646b79; }
 .field input:focus,.field select:focus,.field textarea:focus { border-color: #547fd7; }
 .field small { color: #7e8593; font-size: 9px; font-weight: 400; line-height: 1.4; }
+.field-label { color: #aab0bd; font-size: 10px; font-weight: 600; }
+.recipient-picker-actions { display: flex; gap: 7px; }
+.recipient-picker { display: grid; gap: 5px; max-height: 190px; overflow-y: auto; padding: 7px; border: 1px solid #343844; border-radius: 6px; background: #101218; }
+.recipient-picker-item { display: flex; align-items: center; gap: 8px; padding: 6px; border-radius: 5px; cursor: pointer; }
+.recipient-picker-item:hover { background: #1b202a; }
+.recipient-picker-item input { width: 14px; min-height: 14px; margin: 0; padding: 0; accent-color: #547fd7; }
+.recipient-picker-item span { display: grid; gap: 2px; min-width: 0; }
+.recipient-picker-item strong { overflow: hidden; color: #dce0e9; font-size: 10px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.recipient-picker-item small { color: #7e8593; font-size: 9px; }
 .consent-check { grid-column: 1/-1; display: flex; align-items: flex-start; gap: 9px; padding: 11px; border: 1px solid #343a40; border-radius: 7px; background: #171c20; cursor: pointer; }
 .consent-check input { accent-color: #4a9b78; margin: 2px 0 0; }
 .consent-check span { display: grid; gap: 4px; }
