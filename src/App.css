@@ -391,6 +391,7 @@ th:last-child,td:last-child { padding-right: 14px; }
 .inbox-panel { min-height: 510px; }
 .inbox-toolbar { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; padding: 12px 14px; border-bottom: 1px solid #252933; }
 .inbox-toolbar .field { min-width: min(320px,65%); }
+.inbox-toolbar > span { align-self: center; color: #858c9a; font-size: 9px; }
 .inbox-layout { min-height: 440px; display: grid; grid-template-columns: minmax(240px,.75fr) minmax(0,1.6fr); }
 .conversation-list { max-height: 560px; overflow-y: auto; border-right: 1px solid #252933; }
 .conversation-item { width: 100%; display: flex; align-items: flex-start; gap: 9px; padding: 12px; border: 0; border-bottom: 1px solid #22252e; color: inherit; background: transparent; text-align: left; cursor: pointer; }
@@ -399,7 +400,7 @@ th:last-child,td:last-child { padding-right: 14px; }
 .conversation-copy { flex: 1; overflow: hidden; }
 .conversation-copy strong { overflow: hidden; color: #dce1eb; font-size: 9.5px; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-copy span { overflow: hidden; color: #8d94a2; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
-.conversation-copy small { color: #697180; font-size: 8px; }
+.conversation-copy small { overflow: hidden; color: #697180; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-unread { display: grid; min-width: 18px; height: 18px; place-items: center; padding: 0 4px; border-radius: 10px; color: #fff; background: #4278ed; font-size: 8px; }
 .conversation-detail { min-width: 0; display: flex; flex-direction: column; }
 .conversation-detail-heading { padding: 14px 16px; border-bottom: 1px solid #252933; }

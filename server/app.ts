@@ -1058,23 +1058,44 @@ app.delete('/api/agent-links/:id', requireRoles('admin'), async (req: ApiRequest
 })
 
 app.get('/api/inbox/conversations', requireRoles('admin', 'campaign_manager'), async (_req, res) => {
-  const { rows } = await pool.query(`
+  const pagination = z.object({
+    limit: z.coerce.number().int().min(1).max(200).default(200),
+    offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+  }).parse(_req.query)
+  const scope = `
+    FROM conversations c
+    JOIN telegram_accounts a ON a.id = c.account_id AND a.deleted_at IS NULL
+    WHERE c.account_id IS NOT NULL AND c.telegram_peer_id != ''
+  `
+  const total = await pool.query<{ count: number }>(`SELECT count(*) AS count ${scope}`)
+  const { rows } = await pool.query<{
+    id: string
+    telegram_peer_id: string
+    unread_count: number
+    last_message_at: string | null
+    telegram_title: string | null
+    telegram_username: string | null
+    account_id: string
+    account_name: string
+    last_message: string | null
+  }>(`
     SELECT c.id, c.telegram_peer_id, c.unread_count, c.last_message_at,
       c.telegram_title, c.telegram_username, a.id AS account_id, a.account_name,
       (SELECT body FROM conversation_messages m WHERE m.conversation_id = c.id ORDER BY m.sent_at DESC LIMIT 1) AS last_message
-    FROM conversations c
-    JOIN telegram_accounts a ON a.id = c.account_id AND a.deleted_at IS NULL
-    LEFT JOIN recipients r ON r.id = c.recipient_id
-    WHERE c.account_id IS NOT NULL AND c.telegram_peer_id != ''
-    ORDER BY c.last_message_at DESC
-    LIMIT 500
-  `)
-  res.json(rows.map((row) => ({
-    id: row.id, peerId: row.telegram_peer_id, unreadCount: row.unread_count,
-    lastMessageAt: row.last_message_at ?? '', lastMessage: row.last_message ?? '',
-    accountId: row.account_id, accountName: row.account_name,
-    username: row.telegram_username ?? '', title: row.telegram_title ?? '',
-  })))
+    ${scope}
+    ORDER BY CASE WHEN c.unread_count > 0 THEN 0 ELSE 1 END,
+      datetime(c.last_message_at) DESC, c.updated_at DESC
+    LIMIT $1 OFFSET $2
+  `, [pagination.limit, pagination.offset])
+  res.json({
+    items: rows.map((row) => ({
+      id: row.id, peerId: row.telegram_peer_id, unreadCount: row.unread_count,
+      lastMessageAt: row.last_message_at ?? '', lastMessage: row.last_message ?? '',
+      accountId: row.account_id, accountName: row.account_name,
+      username: row.telegram_username ?? '', title: row.telegram_title ?? '',
+    })),
+    total: total.rows[0]?.count ?? 0,
+  })
 })
 
 app.post('/api/inbox/sync', requireRoles('admin', 'campaign_manager'), async (req: ApiRequest, res) => {

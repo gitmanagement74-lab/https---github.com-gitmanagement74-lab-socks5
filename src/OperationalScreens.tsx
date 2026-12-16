@@ -51,6 +51,7 @@ type Conversation = {
   username: string
   title: string
 }
+type InboxConversationsPage = { items: Conversation[]; total: number }
 type ConversationMessage = { id: string; direction: 'incoming' | 'outgoing'; body: string; sentAt: string }
 type AgentUser = { id: string; name: string; email: string }
 type AgentLink = {
@@ -88,6 +89,14 @@ function formatDateTime(value: string) {
   if (!value) return 'No activity recorded'
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date)
+}
+
+function sortInboxConversations(conversations: Conversation[]) {
+  return [...conversations].sort((left, right) => {
+    const unreadPriority = Number(right.unreadCount > 0) - Number(left.unreadCount > 0)
+    if (unreadPriority) return unreadPriority
+    return (new Date(right.lastMessageAt).getTime() || 0) - (new Date(left.lastMessageAt).getTime() || 0)
+  })
 }
 
 function csvCell(value: string) {
@@ -325,20 +334,31 @@ function PhoneCheckerPage() {
 
 function InboxPage({ accounts }: { accounts: TelegramAccount[] }) {
   const connectedAccounts = accounts.filter((account) => account.connectionStatus === 'connected')
-  const [accountId, setAccountId] = useState(connectedAccounts[0]?.id ?? '')
   const [conversations, setConversations] = useState<Conversation[]>([])
-  const [activeId, setActiveId] = useState('')
+  const [totalConversations, setTotalConversations] = useState(0)
+  const [activeConversation, setActiveConversation] = useState<Conversation | null>(null)
   const [messages, setMessages] = useState<ConversationMessage[]>([])
   const [reply, setReply] = useState('')
   const [loading, setLoading] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [sending, setSending] = useState(false)
+  const [syncProgress, setSyncProgress] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
-  const loadConversations = useCallback(async () => {
+  const loadConversations = useCallback(async (offset = 0, append = false) => {
     try {
-      setConversations(await apiRequest<Conversation[]>('/api/inbox/conversations'))
+      const page = await apiRequest<InboxConversationsPage>(
+        `/api/inbox/conversations?limit=200&offset=${offset}`,
+      )
+      setConversations((current) => sortInboxConversations(append
+        ? [...current, ...page.items.filter((item) => !current.some((existing) => existing.id === item.id))]
+        : page.items))
+      setTotalConversations(page.total)
+      setActiveConversation((current) => current
+        ? page.items.find((conversation) => conversation.id === current.id) ?? current
+        : null)
       setError('')
     } catch (cause) {
       setError(errorText(cause))
@@ -349,6 +369,10 @@ function InboxPage({ accounts }: { accounts: TelegramAccount[] }) {
     setLoading(true)
     try {
       setMessages(await apiRequest<ConversationMessage[]>(`/api/inbox/conversations/${id}/messages`))
+      setConversations((current) => sortInboxConversations(current.map((conversation) =>
+        conversation.id === id ? { ...conversation, unreadCount: 0 } : conversation,
+      )))
+      setActiveConversation((current) => current?.id === id ? { ...current, unreadCount: 0 } : current)
       setError('')
       await loadConversations()
     } catch (cause) {
@@ -360,29 +384,53 @@ function InboxPage({ accounts }: { accounts: TelegramAccount[] }) {
 
   useEffect(() => {
     let active = true
-    apiRequest<Conversation[]>('/api/inbox/conversations')
-      .then((data) => { if (active) setConversations(data) })
+    apiRequest<InboxConversationsPage>('/api/inbox/conversations?limit=200&offset=0')
+      .then((page) => {
+        if (!active) return
+        setConversations(sortInboxConversations(page.items))
+        setTotalConversations(page.total)
+      })
       .catch((cause: unknown) => { if (active) setError(errorText(cause)) })
     return () => { active = false }
   }, [])
-  const visibleConversations = useMemo(
-    () => conversations.filter((conversation) => !accountId || conversation.accountId === accountId),
-    [accountId, conversations],
-  )
-  const activeConversation = conversations.find((conversation) => conversation.id === activeId)
+  const visibleConversations = useMemo(() => sortInboxConversations(conversations), [conversations])
+
+  async function loadMoreConversations() {
+    setLoadingMore(true)
+    await loadConversations(conversations.length, true)
+    setLoadingMore(false)
+  }
 
   async function sync() {
-    if (!accountId) return
+    if (!connectedAccounts.length) return
     setSyncing(true)
     setError('')
+    setNotice('')
+    let syncedConversations = 0
+    let syncedAccounts = 0
+    let failedAccounts = 0
+    const syncFailures: string[] = []
     try {
-      const result = await apiRequest<{ synced: number }>('/api/inbox/sync', { method: 'POST', body: jsonBody({ accountId }) })
-      setNotice(`Synced ${result.synced} private conversations.`)
+      for (const [index, account] of connectedAccounts.entries()) {
+        setSyncProgress(`Syncing ${index + 1} of ${connectedAccounts.length}: ${account.accountName}`)
+        try {
+          const result = await apiRequest<{ synced: number }>('/api/inbox/sync', {
+            method: 'POST',
+            body: jsonBody({ accountId: account.id }),
+          })
+          syncedConversations += result.synced
+          syncedAccounts += 1
+        } catch (cause) {
+          failedAccounts += 1
+          syncFailures.push(`${account.accountName}: ${errorText(cause)}`)
+        }
+      }
       await loadConversations()
-    } catch (cause) {
-      setError(errorText(cause))
+      setNotice(`Synced ${syncedConversations} private conversations from ${syncedAccounts} account${syncedAccounts === 1 ? '' : 's'}${failedAccounts ? `; ${failedAccounts} account${failedAccounts === 1 ? '' : 's'} could not be synced` : ''}.`)
+      if (syncFailures.length) setError(syncFailures.slice(0, 3).join(' · '))
     } finally {
       setSyncing(false)
+      setSyncProgress('')
     }
   }
 
@@ -405,26 +453,27 @@ function InboxPage({ accounts }: { accounts: TelegramAccount[] }) {
   }
 
   return <>
-    <PageTitle eyebrow="TELEGRAM MESSAGES" title="Inbox" description="Sync private conversations from a connected account and reply one message at a time." action={<button className="button button-secondary" onClick={() => void loadConversations()}><RefreshCw size={15} /> Refresh</button>} />
+    <PageTitle eyebrow="TELEGRAM MESSAGES" title="Inbox" description="View synced conversations from all accounts in one list. Threads stay account-specific, and unread conversations appear first." action={<button className="button button-secondary" onClick={() => void loadConversations()}><RefreshCw size={15} /> Refresh</button>} />
     <div className="notice"><LockKeyhole size={16} /><span>Messages are fetched only when you sync/open a conversation. Replies are sent only when you press Send. No bulk or automated messaging is performed here.</span></div>
     <ErrorNotice error={error} />
     {notice && <div className="success-notice"><Check size={15} />{notice}<button className="icon-button" aria-label="Dismiss" onClick={() => setNotice('')}><X size={14} /></button></div>}
-    {!connectedAccounts.length ? <section className="panel module-empty"><Bot size={20} /><strong>No connected Telegram accounts</strong><p>Connect an account first. Telegram API credentials are required for inbox sync.</p></section> :
-      <section className="panel inbox-panel">
-        <div className="inbox-toolbar"><label className="field">Account<select value={accountId} onChange={(event) => {         setAccountId(event.target.value); setActiveId(''); setMessages([]) }}>{connectedAccounts.map((account) => <option key={account.id} value={account.id}>{account.accountName}</option>)}</select></label><button className="button button-primary" onClick={() => void sync()} disabled={!accountId || syncing}><RefreshCw size={15} />{syncing ? 'Syncing…' : 'Sync Telegram'}</button></div>
-        <div className="inbox-layout">
-          <div className="conversation-list">{visibleConversations.map((conversation) => <button key={conversation.id} className={`conversation-item ${activeId === conversation.id ? 'active' : ''}`} onClick={() => { setMessages([]); setActiveId(conversation.id); void loadMessages(conversation.id) }}><span className="conversation-avatar"><Bot size={15} /></span><span className="conversation-copy"><strong>{conversation.username ? `@${conversation.username}` : conversation.title || `Telegram user ${conversation.peerId}`}</strong><span>{conversation.lastMessage || 'Open conversation'}</span><small>{formatDateTime(conversation.lastMessageAt)}</small></span>{conversation.unreadCount > 0 && <span className="conversation-unread">{conversation.unreadCount}</span>}</button>)}
-            {!visibleConversations.length && <div className="module-empty">No synced conversations for this account. Choose Sync Telegram.</div>}
-          </div>
-          <div className="conversation-detail">
-            {!activeConversation ? <div className="module-empty"><Inbox size={20} /><strong>Select a conversation</strong><p>Messages from private chats appear here after sync.</p></div> : <>
-              <div className="conversation-detail-heading"><div><strong>{activeConversation.username ? `@${activeConversation.username}` : activeConversation.title || `Telegram user ${activeConversation.peerId}`}</strong><span>{activeConversation.accountName}</span></div></div>
-              <div className="message-history">{loading ? <div className="module-empty">Loading messages…</div> : messages.map((message) => <div key={message.id} className={`chat-message ${message.direction}`}><p>{message.body || '(non-text message)'}</p><small>{formatDateTime(message.sentAt)}</small></div>)}</div>
-              <form className="reply-form" onSubmit={(event) => void sendReply(event)}><textarea aria-label="Reply message" rows={2} maxLength={4096} value={reply} onChange={(event) => setReply(event.target.value)} placeholder="Write a reply…" /><button className="button button-primary" type="submit" disabled={!reply.trim() || sending}>{sending ? 'Sending…' : 'Send'}</button></form>
-            </>}
-          </div>
+    {!connectedAccounts.length && <div className="notice"><Bot size={16} /><span>No connected Telegram accounts. Previously synced threads remain visible, but connect an account to sync or reply.</span></div>}
+    <section className="panel inbox-panel">
+      <div className="inbox-toolbar"><span>{connectedAccounts.length} connected account{connectedAccounts.length === 1 ? '' : 's'} · showing {visibleConversations.length} of {totalConversations} conversations</span><button className="button button-primary" onClick={() => void sync()} disabled={!connectedAccounts.length || syncing}><RefreshCw size={15} />{syncing ? syncProgress || 'Syncing…' : 'Sync all connected'}</button></div>
+      <div className="inbox-layout">
+        <div className="conversation-list">{visibleConversations.map((conversation) => <button key={conversation.id} className={`conversation-item ${activeConversation?.id === conversation.id ? 'active' : ''}`} onClick={() => { setMessages([]); setActiveConversation(conversation); void loadMessages(conversation.id) }}><span className="conversation-avatar"><Bot size={15} /></span><span className="conversation-copy"><strong>{conversation.username ? `@${conversation.username}` : conversation.title || `Telegram user ${conversation.peerId}`}</strong><span>{conversation.lastMessage || 'Open conversation'}</span><small>{conversation.accountName} · {formatDateTime(conversation.lastMessageAt)}</small></span>{conversation.unreadCount > 0 && <span className="conversation-unread">{conversation.unreadCount}</span>}</button>)}
+          {!visibleConversations.length && <div className="module-empty">No synced conversations yet. Connect accounts and choose Sync all connected.</div>}
+          {visibleConversations.length < totalConversations && <button className="button button-secondary" onClick={() => void loadMoreConversations()} disabled={loadingMore}>{loadingMore ? 'Loading…' : `Load more conversations (${totalConversations - visibleConversations.length} remaining)`}</button>}
         </div>
-      </section>}
+        <div className="conversation-detail">
+          {!activeConversation ? <div className="module-empty"><Inbox size={20} /><strong>Select a conversation</strong><p>Messages from private chats appear here after sync.</p></div> : <>
+            <div className="conversation-detail-heading"><div><strong>{activeConversation.username ? `@${activeConversation.username}` : activeConversation.title || `Telegram user ${activeConversation.peerId}`}</strong><span>{activeConversation.accountName}</span></div></div>
+            <div className="message-history">{loading ? <div className="module-empty">Loading messages…</div> : messages.map((message) => <div key={message.id} className={`chat-message ${message.direction}`}><p>{message.body || '(non-text message)'}</p><small>{formatDateTime(message.sentAt)}</small></div>)}</div>
+            <form className="reply-form" onSubmit={(event) => void sendReply(event)}><textarea aria-label="Reply message" rows={2} maxLength={4096} value={reply} onChange={(event) => setReply(event.target.value)} placeholder="Write a reply…" /><button className="button button-primary" type="submit" disabled={!reply.trim() || sending}>{sending ? 'Sending…' : 'Send'}</button></form>
+          </>}
+        </div>
+      </div>
+    </section>
   </>
 }
 
