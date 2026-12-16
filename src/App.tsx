@@ -8,6 +8,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { ApiError, apiRequest, jsonBody } from './api'
+import { parseCsv } from './csv'
 import { OperationalScreen, PublicLeadForm } from './OperationalScreens'
 import './App.css'
 
@@ -213,6 +214,15 @@ function App() {
     )
   }
 
+  function setTelegramDailyLimit(account: TelegramAccount, dailyMessageLimit: number) {
+    return mutate(`Updated ${account.accountName} daily message limit to ${dailyMessageLimit}`, () =>
+      apiRequest(`/api/telegram-accounts/${account.id}/daily-limit`, {
+        method: 'PATCH',
+        body: jsonBody({ dailyMessageLimit }),
+      }),
+    )
+  }
+
   function addCampaign(value: CampaignInput) {
     return mutate(`Created campaign “${value.name}”`, () =>
       apiRequest('/api/campaigns', { method: 'POST', body: jsonBody(value) }),
@@ -261,16 +271,15 @@ function App() {
     reader.onload = () => {
       void (async () => {
         try {
-          const lines = String(reader.result ?? '').split(/\r?\n/).filter(Boolean)
-          if (lines.length < 2) throw new Error('The CSV must include a header row and at least one proxy.')
-          const headers = parseCsvRow(lines[0]).map((header) => header.trim().toLowerCase())
+          const csvRows = parseCsv(String(reader.result ?? ''))
+          if (csvRows.length < 2) throw new Error('The CSV must include a header row and at least one proxy.')
+          const headers = csvRows[0].map((header) => header.trim().toLowerCase())
           const column = (name: string) => headers.findIndex((header) => header === name)
           const hostIndex = column('host')
           const portIndex = column('port')
           const protocolIndex = column('protocol')
           if ([hostIndex, portIndex, protocolIndex].some((index) => index < 0)) throw new Error('Proxy CSV needs host, port, and protocol columns.')
-          const proxies = lines.slice(1).flatMap((line) => {
-            const cells = parseCsvRow(line)
+          const proxies = csvRows.slice(1).flatMap((cells) => {
             const host = (cells[hostIndex] ?? '').trim()
             const port = Number(cells[portIndex])
             const protocol = (cells[protocolIndex] ?? '').trim().toUpperCase()
@@ -299,21 +308,27 @@ function App() {
     reader.onload = () => {
       void (async () => {
         try {
-          const lines = String(reader.result ?? '').split(/\r?\n/).filter(Boolean)
-          if (lines.length < 2) throw new Error('The CSV must include a header row and at least one recipient.')
-          const headers = parseCsvRow(lines[0]).map((header) => header.trim().toLowerCase())
+          const csvRows = parseCsv(String(reader.result ?? ''))
+          if (csvRows.length < 2) throw new Error('The CSV must include a header row and at least one recipient.')
+          const headers = csvRows[0].map((header) => header.trim().toLowerCase().replace(/[\s-]+/g, '_'))
           const index = (names: string[]) => headers.findIndex((header) => names.includes(header))
-          const nameIndex = index(['name', 'full_name', 'full name'])
-          const phoneIndex = index(['phone_number', 'phone', 'number'])
-          const consentIndex = index(['consent', 'opt_in', 'opt-in', 'consent_status'])
-          if (nameIndex < 0 || phoneIndex < 0) throw new Error('CSV needs name and phone_number columns. Add a consent column only for contacts with documented opt-in.')
+          const nameIndex = index(['name', 'full_name', 'contact_name', 'recipient_name'])
+          const firstNameIndex = index(['first_name', 'firstname'])
+          const lastNameIndex = index(['last_name', 'lastname'])
+          const phoneIndex = index(['phone_number', 'phone', 'number', 'mobile', 'mobile_number', 'phone_no', 'mobile_no', 'contact_number', 'telephone'])
+          const consentIndex = index(['consent', 'opt_in', 'consent_status'])
+          if ((nameIndex < 0 && firstNameIndex < 0) || phoneIndex < 0) {
+            throw new Error('CSV needs a name (or first_name) and phone_number column. Add a consent column only for contacts with documented opt-in.')
+          }
           const seen = new Set<string>()
-          const rows = lines.slice(1).flatMap((line) => {
-            const cells = parseCsvRow(line)
-            const name = (cells[nameIndex] ?? '').trim()
+          const rows = csvRows.slice(1).flatMap((cells) => {
+            const name = nameIndex >= 0
+              ? (cells[nameIndex] ?? '').trim()
+              : [cells[firstNameIndex], lastNameIndex >= 0 ? cells[lastNameIndex] : ''].filter(Boolean).join(' ').trim()
             const phoneNumber = (cells[phoneIndex] ?? '').trim()
-            if (!name || !phoneNumber || seen.has(phoneNumber)) return []
-            seen.add(phoneNumber)
+            const phoneKey = phoneNumber.replace(/[\s().-]/g, '').replace(/^00/, '+')
+            if (!name || !phoneNumber || seen.has(phoneKey)) return []
+            seen.add(phoneKey)
             const consent = ['true', 'yes', '1', 'opted-in', 'opted_in', 'consented'].includes((cells[consentIndex] ?? '').trim().toLowerCase())
             return [{
               name, phoneNumber, consent, consentSource: consent ? `CSV import: ${file.name}` : '',
@@ -354,7 +369,7 @@ function App() {
 
   function renderContent() {
     if (screen === 'Dashboard') return <Dashboard name={user?.name ?? 'Admin'} workspace={workspace} totals={totals} onNavigate={setScreen} onExport={() => void exportWorkspace()} showSetup={showSetup} onDismissSetup={() => setShowSetup(false)} />
-    if (screen === 'Telegram Accounts') return <TelegramAccounts accounts={workspace.accounts} onAdd={() => setDialog('telegramAccount')} onRemove={removeTelegramAccount} onRefresh={refreshWorkspace} onToast={setToast} />
+    if (screen === 'Telegram Accounts') return <TelegramAccounts accounts={workspace.accounts} onAdd={() => setDialog('telegramAccount')} onRemove={removeTelegramAccount} onRefresh={refreshWorkspace} onToast={setToast} onSetDailyLimit={setTelegramDailyLimit} />
     if (screen === 'Proxies / Connection Settings') return <Proxies proxies={workspace.proxies} onAdd={() => setDialog('proxy')} onRemove={removeProxy} onCheck={checkProxy} onImport={importProxies} />
     if (screen === 'Recipients') return <Recipients recipients={visibleRecipients} total={totals.recipients} eligible={totals.eligible} query={query} setQuery={setQuery} onAdd={() => setDialog('recipient')} onImport={importRecipients} onExport={exportRecipients} onRemove={removeRecipient} onConsentChange={changeConsent} />
     if (screen === 'Campaigns') return <Campaigns campaigns={workspace.campaigns} recipients={workspace.recipients} accounts={workspace.accounts} onAdd={() => setDialog('campaign')} onUpdate={updateCampaign} onDelete={removeCampaign} />
@@ -459,13 +474,16 @@ function Proxies({ proxies, onAdd, onRemove, onCheck, onImport }: { proxies: Pro
   </>
 }
 
-function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast }: { accounts: TelegramAccount[]; onAdd: () => void; onRemove: (account: TelegramAccount) => void; onRefresh: () => Promise<void>; onToast: (message: string) => void }) {
+function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast, onSetDailyLimit }: { accounts: TelegramAccount[]; onAdd: () => void; onRemove: (account: TelegramAccount) => void; onRefresh: () => Promise<void>; onToast: (message: string) => void; onSetDailyLimit: (account: TelegramAccount, limit: number) => Promise<string> }) {
   const [query, setQuery] = useState('')
   const [loginAccount, setLoginAccount] = useState<TelegramAccount | null>(null)
   const [loginStep, setLoginStep] = useState<'starting' | 'connect' | 'code' | 'password'>('starting')
   const [deliveryMethod, setDeliveryMethod] = useState('')
   const [loginError, setLoginError] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
+  const [editingLimitId, setEditingLimitId] = useState('')
+  const [dailyLimitDraft, setDailyLimitDraft] = useState('')
+  const [savingLimitId, setSavingLimitId] = useState('')
   const normalizedQuery = query.trim().toLowerCase()
   const visibleAccounts = accounts.filter((account) =>
     [account.accountName, account.phoneNumber, account.username, account.telegramUserId]
@@ -556,9 +574,21 @@ function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast }: { a
     }
   }
 
+  async function saveDailyLimit(account: TelegramAccount) {
+    const limit = Number(dailyLimitDraft)
+    if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+      onToast('Set the account daily limit between 1 and 20 messages.')
+      return
+    }
+    setSavingLimitId(account.id)
+    const error = await onSetDailyLimit(account, limit)
+    setSavingLimitId('')
+    if (!error) setEditingLimitId('')
+  }
+
   return <>
     <PageTitle eyebrow="CONNECTIONS" title="Telegram Accounts" description="Manage account records and review their connection status." action={<button className="button button-primary" onClick={onAdd}><Plus size={16} /> Add Account</button>} />
-    <div className="notice"><LockKeyhole size={16} /><span>Connect using Telegram API credentials configured locally. Login codes and two-step passwords are entered here but never stored. Campaigns use these authenticated accounts with a conservative daily sending cap.</span></div>
+    <div className="notice"><LockKeyhole size={16} /><span>Connect using Telegram API credentials configured locally. Login codes and two-step passwords are entered here but never stored. Set each account’s daily campaign limit from 1 to 20 messages.</span></div>
     <div className="account-stats">
       <div><span>Total accounts</span><strong>{accounts.length}</strong></div>
       <div><span>Connected</span><strong className="green-text">{connected}</strong></div>
@@ -578,7 +608,13 @@ function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast }: { a
           <td><StatusPill status={account.status.replace(/_/g, ' ')} /></td>
           <td><StatusPill status={account.connectionStatus} /></td>
           <td>{account.messagesSentToday}</td>
-          <td>{account.dailyMessageLimit || 20}</td>
+          <td>{editingLimitId === account.id
+            ? <form className="daily-limit-editor" onSubmit={(event) => { event.preventDefault(); void saveDailyLimit(account) }}>
+              <input aria-label={`Daily message limit for ${account.accountName}`} type="number" min="1" max="20" step="1" value={dailyLimitDraft} onChange={(event) => setDailyLimitDraft(event.target.value)} />
+              <button className="icon-button" type="submit" aria-label="Save daily limit" disabled={savingLimitId === account.id}><Check size={14} /></button>
+              <button className="icon-button" type="button" aria-label="Cancel daily limit edit" onClick={() => setEditingLimitId('')} disabled={savingLimitId === account.id}><X size={14} /></button>
+            </form>
+            : <div className="daily-limit-value"><span>{account.dailyMessageLimit || 20}</span><button className="icon-button" type="button" aria-label={`Change daily limit for ${account.accountName}`} title="Change daily limit" onClick={() => { setEditingLimitId(account.id); setDailyLimitDraft(String(account.dailyMessageLimit || 20)) }}><Settings size={13} /></button></div>}</td>
           <td>{account.totalMessagesSent}</td>
           <td><div className="row-actions">{account.connectionStatus === 'connected' ? <button className="small-action subtle" onClick={() => void disconnectAccount(account)}>Disconnect</button> : <button className="small-action subtle" onClick={() => void connectAccount(account)}>Connect</button>}<button className="icon-button danger-hover" aria-label={`Remove Telegram account ${account.accountName}`} title="Remove account record" onClick={() => onRemove(account)}><Trash2 size={15} /></button></div></td>
         </tr>)}
@@ -796,21 +832,6 @@ function LoginPage({ onSubmit, onRetry }: { onSubmit: (email: string, password: 
 
 function AuthMessage({ title, description, action, onAction }: { title: string; description: string; action?: string; onAction?: () => void }) {
   return <div className="auth-page"><section className="auth-card"><div className="brand-mark"><Send size={17} fill="currentColor" /></div><span className="brand-name">tele<span>crm</span></span><h1>{title}</h1><p>{description}</p>{action && onAction && <button className="button button-primary" onClick={onAction}>{action}</button>}</section></div>
-}
-
-function parseCsvRow(row: string): string[] {
-  const values: string[] = []
-  let value = ''
-  let quoted = false
-  for (let index = 0; index < row.length; index += 1) {
-    const char = row[index]
-    if (char === '"' && row[index + 1] === '"' && quoted) { value += '"'; index += 1 }
-    else if (char === '"') quoted = !quoted
-    else if (char === ',' && !quoted) { values.push(value); value = '' }
-    else value += char
-  }
-  values.push(value)
-  return values
 }
 
 function csvCell(value: string) {

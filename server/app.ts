@@ -42,6 +42,9 @@ const telegramAccountSchema = z.object({
   accountName: z.string().trim().min(1).max(120),
   phoneNumber: z.string().trim().regex(/^\+[1-9]\d{6,14}$/, 'Use an international phone number such as +15551234567.'),
 })
+const telegramDailyLimitSchema = z.object({
+  dailyMessageLimit: z.coerce.number().int().min(1).max(20),
+})
 const recipientSchema = z.object({
   name: z.string().trim().min(1).max(120),
   phoneNumber: z.string().trim().transform(normalizePhoneNumber)
@@ -482,6 +485,23 @@ app.get('/api/telegram-accounts', async (_req, res) => {
     hasSession: Boolean(row.has_session),
     createdAt: row.created_at,
   })))
+})
+
+app.patch('/api/telegram-accounts/:id/daily-limit', requireRoles('admin'), async (req: ApiRequest, res) => {
+  const id = uuidSchema.parse(req.params.id)
+  const { dailyMessageLimit } = telegramDailyLimitSchema.parse(req.body)
+  const updated = await inTransaction(async (client) => {
+    const result = await client.query<{ account_name: string; daily_message_limit: number }>(
+      `UPDATE telegram_accounts SET daily_message_limit = $2, updated_at = now()
+       WHERE id = $1 AND deleted_at IS NULL
+       RETURNING account_name, daily_message_limit`,
+      [id, dailyMessageLimit],
+    )
+    if (!result.rows[0]) throw new HttpError(404, 'Telegram account not found.')
+    await writeActivity(client, req.user!.id, 'telegram_account.daily_limit_updated', 'telegram_account', id, `Set ${result.rows[0].account_name} daily message limit to ${dailyMessageLimit}`)
+    return result.rows[0]
+  })
+  res.json({ dailyMessageLimit: updated.daily_message_limit })
 })
 
 app.post('/api/telegram-accounts', requireRoles('admin'), async (req: ApiRequest, res) => {
