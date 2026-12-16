@@ -8,6 +8,7 @@ import helmet from 'helmet'
 import { z } from 'zod'
 import { env } from './env.js'
 import { inTransaction, pool, type DbClient } from './db.js'
+import { distributeCampaignRecipients } from './campaignAssignment.js'
 import {
   activateTelegramSession, beginTelegramLogin, cancelTelegramLogin, connectSavedTelegramAccount,
   checkConfiguredTelegramProxy, disconnectTelegramAccount, getTelegramInboxMessages, listTelegramInboxDialogs,
@@ -45,6 +46,15 @@ const telegramAccountSchema = z.object({
 const telegramDailyLimitSchema = z.object({
   dailyMessageLimit: z.coerce.number().int().min(1).max(20),
 })
+const bulkTelegramDailyLimitSchema = z.object({
+  accountIds: z.array(uuidSchema).min(1).max(500)
+    .refine((ids) => new Set(ids).size === ids.length, 'Select each Telegram account only once.'),
+  dailyMessageLimit: z.coerce.number().int().min(1).max(20),
+})
+const bulkRecipientDeleteSchema = z.object({
+  ids: z.array(uuidSchema).min(1).max(1000)
+    .refine((ids) => new Set(ids).size === ids.length, 'Select each recipient only once.'),
+})
 const recipientSchema = z.object({
   name: z.string().trim().min(1).max(120),
   phoneNumber: z.string().trim().transform(normalizePhoneNumber)
@@ -62,7 +72,8 @@ const campaignSchema = z.object({
   message: z.string().trim().min(1).max(4096),
   recipientIds: z.array(uuidSchema).min(1).max(1000)
     .refine((ids) => new Set(ids).size === ids.length, 'Select each recipient only once.'),
-  accountId: uuidSchema,
+  accountIds: z.array(uuidSchema).min(1).max(500)
+    .refine((ids) => new Set(ids).size === ids.length, 'Select each Telegram account only once.'),
   scheduleAt: z.string().datetime({ offset: true }),
 })
 const warmupPlanSchema = z.object({
@@ -504,6 +515,26 @@ app.patch('/api/telegram-accounts/:id/daily-limit', requireRoles('admin'), async
   res.json({ dailyMessageLimit: updated.daily_message_limit })
 })
 
+app.patch('/api/telegram-accounts/bulk-daily-limit', requireRoles('admin'), async (req: ApiRequest, res) => {
+  const { accountIds, dailyMessageLimit } = bulkTelegramDailyLimitSchema.parse(req.body)
+  const updated = await inTransaction(async (client) => {
+    const placeholders = accountIds.map((_, index) => `$${index + 1}`).join(', ')
+    const accounts = await client.query<{ id: string }>(
+      `SELECT id FROM telegram_accounts WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
+      accountIds,
+    )
+    if (accounts.rowCount !== accountIds.length) throw new HttpError(404, 'One or more selected Telegram accounts were not found.')
+    await client.query(
+      `UPDATE telegram_accounts SET daily_message_limit = $${accountIds.length + 1}, updated_at = now()
+       WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
+      [...accountIds, dailyMessageLimit],
+    )
+    await writeActivity(client, req.user!.id, 'telegram_account.daily_limit_bulk_updated', 'telegram_account', null, `Set daily message limit to ${dailyMessageLimit} for ${accountIds.length} Telegram accounts`)
+    return accountIds.length
+  })
+  res.json({ updated })
+})
+
 app.post('/api/telegram-accounts', requireRoles('admin'), async (req: ApiRequest, res) => {
   const input = telegramAccountSchema.parse(req.body)
   const account = await inTransaction(async (client) => {
@@ -633,7 +664,15 @@ app.post('/api/telegram-accounts/:id/disconnect', requireRoles('admin'), async (
     await client.query(
       `UPDATE campaigns SET status = 'paused', updated_at = now()
        WHERE status IN ('scheduled', 'running')
-         AND id IN (SELECT campaign_id FROM campaign_accounts WHERE account_id = $1)`,
+         AND id IN (SELECT campaign_id FROM campaign_accounts WHERE account_id = $1)
+         AND NOT EXISTS (
+           SELECT 1 FROM campaign_accounts other_ca
+           JOIN telegram_accounts other_a ON other_a.id = other_ca.account_id
+           JOIN telegram_account_sessions other_s ON other_s.account_id = other_a.id
+           WHERE other_ca.campaign_id = campaigns.id AND other_ca.account_id != $1
+             AND other_a.deleted_at IS NULL AND other_a.connection_status = 'connected'
+             AND other_a.status IN ('active', 'cooldown')
+         )`,
       [id],
     )
     await writeActivity(client, req.user!.id, 'telegram_account.disconnected', 'telegram_account', id, `Disconnected Telegram account ${account.rows[0].account_name}`)
@@ -657,7 +696,15 @@ app.delete('/api/telegram-accounts/:id', requireRoles('admin'), async (req: ApiR
     await client.query(
       `UPDATE campaigns SET status = 'paused', updated_at = now()
        WHERE status IN ('scheduled', 'running')
-         AND id IN (SELECT campaign_id FROM campaign_accounts WHERE account_id = $1)`,
+         AND id IN (SELECT campaign_id FROM campaign_accounts WHERE account_id = $1)
+         AND NOT EXISTS (
+           SELECT 1 FROM campaign_accounts other_ca
+           JOIN telegram_accounts other_a ON other_a.id = other_ca.account_id
+           JOIN telegram_account_sessions other_s ON other_s.account_id = other_a.id
+           WHERE other_ca.campaign_id = campaigns.id AND other_ca.account_id != $1
+             AND other_a.deleted_at IS NULL AND other_a.connection_status = 'connected'
+             AND other_a.status IN ('active', 'cooldown')
+         )`,
       [id],
     )
     await client.query('DELETE FROM telegram_account_sessions WHERE account_id = $1', [id])
@@ -1347,6 +1394,53 @@ app.delete('/api/recipients/:id', requireRoles('admin'), async (req: ApiRequest,
   res.status(204).end()
 })
 
+app.post('/api/recipients/bulk-delete', requireRoles('admin'), async (req: ApiRequest, res) => {
+  const { ids } = bulkRecipientDeleteSchema.parse(req.body)
+  const deleted = await inTransaction(async (client) => {
+    const placeholders = ids.map((_, index) => `$${index + 1}`).join(', ')
+    const recipients = await client.query<{
+      id: string
+      phone_number: string | null
+      telegram_username: string | null
+      telegram_user_id: string | null
+    }>(
+      `SELECT id, phone_number, telegram_username, telegram_user_id
+       FROM recipients WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
+      ids,
+    )
+    if (recipients.rowCount !== ids.length) throw new HttpError(404, 'One or more selected recipients were not found.')
+
+    const suppressions = recipients.rows.flatMap((recipient) => [
+      ...(recipient.phone_number ? [{ recipientId: recipient.id, type: 'phone', value: recipient.phone_number }] : []),
+      ...(recipient.telegram_username ? [{ recipientId: recipient.id, type: 'telegram_username', value: recipient.telegram_username.toLowerCase() }] : []),
+      ...(recipient.telegram_user_id ? [{ recipientId: recipient.id, type: 'telegram_user_id', value: recipient.telegram_user_id }] : []),
+    ])
+    if (suppressions.length) {
+      const values: string[] = []
+      const parameters: string[] = []
+      for (const suppression of suppressions) {
+        const offset = parameters.length
+        values.push(`($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, 'record deleted', 'administrator')`)
+        parameters.push(randomUUID(), suppression.recipientId, suppression.type, suppression.value)
+      }
+      await client.query(
+        `INSERT INTO suppression_list (id, recipient_id, identifier_type, normalized_value, reason, source)
+         VALUES ${values.join(', ')} ON CONFLICT DO NOTHING`,
+        parameters,
+      )
+    }
+
+    await client.query(
+      `UPDATE recipients SET deleted_at = now(), updated_at = now()
+       WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
+      ids,
+    )
+    await writeActivity(client, req.user!.id, 'recipient.bulk_deleted', 'recipient', null, `Removed ${recipients.rows.length} recipient contacts and suppressed their identifiers`)
+    return recipients.rows.length
+  })
+  res.json({ deleted })
+})
+
 app.get('/api/campaigns', async (_req, res) => {
   const { rows } = await pool.query<CampaignDbRow & { review_required: number; recipient_count: number; sent_count: number; failed_count: number; last_failure: string | null }>(`
     SELECT c.id, c.name, c.description, c.status, c.recipient_limit, c.schedule_at, c.created_at,
@@ -1385,15 +1479,17 @@ app.post('/api/campaigns', requireRoles('admin', 'campaign_manager'), async (req
   const scheduledAt = new Date(input.scheduleAt)
   if (scheduledAt.getTime() <= Date.now()) throw new HttpError(400, 'Choose a future schedule time.')
   const campaign = await inTransaction(async (client) => {
-    const account = await client.query<{ id: string }>(
+    const accountPlaceholders = input.accountIds.map((_id, index) => `$${index + 1}`).join(', ')
+    const accounts = await client.query<{ id: string }>(
       `SELECT a.id FROM telegram_accounts a
        JOIN telegram_account_sessions s ON s.account_id = a.id
-       WHERE a.id = $1 AND a.deleted_at IS NULL
-         AND a.status = 'active' AND a.connection_status = 'connected'
-       LIMIT 1`,
-      [input.accountId],
+       WHERE a.id IN (${accountPlaceholders}) AND a.deleted_at IS NULL
+         AND a.status = 'active' AND a.connection_status = 'connected'`,
+      input.accountIds,
     )
-    if (!account.rowCount) throw new HttpError(409, 'Choose a connected Telegram account with a saved, authenticated session.')
+    if (accounts.rowCount !== input.accountIds.length) {
+      throw new HttpError(409, 'Every selected Telegram account must be connected and authenticated when scheduling.')
+    }
 
     const recipientPlaceholders = input.recipientIds.map((_id, index) => `$${index + 1}`).join(', ')
     const eligible = await client.query<{ id: string; first_name: string; last_name: string; phone_number: string | null }>(
@@ -1416,8 +1512,14 @@ app.post('/api/campaigns', requireRoles('admin', 'campaign_manager'), async (req
       [randomUUID(), input.name, input.description, input.recipientIds.length, scheduledAt.toISOString(), req.user!.id],
     )
     const row = created.rows[0]
-    await client.query('INSERT INTO campaign_accounts (campaign_id, account_id) VALUES ($1, $2)', [row.id, input.accountId])
-    for (const recipient of eligible.rows) {
+    for (const accountId of input.accountIds) {
+      await client.query('INSERT INTO campaign_accounts (campaign_id, account_id) VALUES ($1, $2)', [row.id, accountId])
+    }
+    const recipientsById = new Map(eligible.rows.map((recipient) => [recipient.id, recipient]))
+    const assignments = distributeCampaignRecipients(input.recipientIds, input.accountIds)
+    for (const assignment of assignments) {
+      const recipient = recipientsById.get(assignment.recipientId)
+      if (!recipient) throw new HttpError(409, 'Every selected recipient must have documented consent and not be suppressed.')
       await client.query(
         `INSERT INTO campaign_recipients (campaign_id, recipient_id, status)
          VALUES ($1, $2, 'queued')`,
@@ -1426,10 +1528,10 @@ app.post('/api/campaigns', requireRoles('admin', 'campaign_manager'), async (req
       await client.query(
         `INSERT INTO campaign_messages (id, campaign_id, recipient_id, account_id, body, status, scheduled_at)
          VALUES ($1, $2, $3, $4, $5, 'pending', $6)`,
-        [randomUUID(), row.id, recipient.id, input.accountId, input.message, scheduledAt.toISOString()],
+        [randomUUID(), row.id, recipient.id, assignment.accountId, input.message, scheduledAt.toISOString()],
       )
     }
-    await writeActivity(client, req.user!.id, 'campaign.created', 'campaign', row.id, `Scheduled campaign “${input.name}” for ${eligible.rows.length} consented recipients`)
+    await writeActivity(client, req.user!.id, 'campaign.created', 'campaign', row.id, `Scheduled campaign “${input.name}” for ${eligible.rows.length} consented recipients across ${input.accountIds.length} Telegram accounts`)
     return row
   })
   res.status(201).json({
@@ -1443,7 +1545,7 @@ app.patch('/api/campaigns/:id/status', requireRoles('admin', 'campaign_manager')
   const id = uuidSchema.parse(req.params.id)
   const input = z.object({ status: z.enum(['scheduled', 'paused', 'cancelled', 'archived']) }).parse(req.body)
   if (input.status === 'scheduled') {
-    const account = await pool.query<{
+    const accounts = await pool.query<{
       id: string
       status: string
       connection_status: string
@@ -1454,25 +1556,32 @@ app.patch('/api/campaigns/:id/status', requireRoles('admin', 'campaign_manager')
        FROM campaign_accounts ca
        JOIN telegram_accounts a ON a.id = ca.account_id
        WHERE ca.campaign_id = $1 AND a.deleted_at IS NULL
-       LIMIT 1`,
+       ORDER BY CASE WHEN a.status = 'active' AND a.connection_status = 'connected' THEN 0 ELSE 1 END,
+         a.created_at`,
       [id],
     )
-    if (!account.rows[0]) throw new HttpError(409, 'The campaign has no available Telegram account.')
-    if (account.rows[0].status !== 'active' || account.rows[0].connection_status !== 'connected') {
-      if (!account.rows[0].has_session) {
-        throw new HttpError(409, 'Reconnect the campaign’s Telegram account before retrying; no saved session is available.')
+    if (!accounts.rows.length) throw new HttpError(409, 'The campaign has no selected Telegram accounts.')
+    let connected = accounts.rows.some((account) =>
+      account.has_session && ['active', 'cooldown'].includes(account.status) && account.connection_status === 'connected',
+    )
+    for (const account of accounts.rows) {
+      if (connected) break
+      if (!account.has_session) continue
+      try {
+        const restored = await connectSavedTelegramAccount(account.id)
+        if (!restored) continue
+        await pool.query(
+          `UPDATE telegram_accounts SET telegram_user_id = $2, username = $3, status = 'active',
+             connection_status = 'connected', last_activity_at = now(), updated_at = now()
+           WHERE id = $1 AND deleted_at IS NULL`,
+          [account.id, restored.telegramUserId, restored.username || null],
+        )
+        connected = true
+      } catch (error) {
+        console.warn(`Could not restore campaign Telegram account ${account.id}; trying another selected account.`, error)
       }
-      const restored = await connectSavedTelegramAccount(account.rows[0].id)
-      if (!restored) {
-        throw new HttpError(409, 'Reconnect the campaign’s Telegram account before retrying; its saved session could not be restored.')
-      }
-      await pool.query(
-        `UPDATE telegram_accounts SET telegram_user_id = $2, username = $3, status = 'active',
-           connection_status = 'connected', last_activity_at = now(), updated_at = now()
-         WHERE id = $1 AND deleted_at IS NULL`,
-        [account.rows[0].id, restored.telegramUserId, restored.username || null],
-      )
     }
+    if (!connected) throw new HttpError(409, 'Reconnect at least one selected Telegram account before resuming.')
   }
   await inTransaction(async (client) => {
     const current = await client.query<{ name: string; status: string }>(
@@ -1520,7 +1629,7 @@ app.patch('/api/campaigns/:id/status', requireRoles('admin', 'campaign_manager')
          JOIN telegram_accounts a ON a.id = ca.account_id
          JOIN telegram_account_sessions s ON s.account_id = a.id
          WHERE ca.campaign_id = $1 AND a.deleted_at IS NULL
-           AND a.status = 'active' AND a.connection_status = 'connected'
+           AND a.status IN ('active', 'cooldown') AND a.connection_status = 'connected'
          LIMIT 1`,
         [id],
       )

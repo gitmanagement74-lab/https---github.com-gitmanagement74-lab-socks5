@@ -19,36 +19,52 @@ type DeliveryJob = {
 
 async function claimNextMessage() {
   return inTransaction(async (client) => {
-    const claimed = await client.query<{ id: string }>(
-      `UPDATE campaign_messages
-       SET claimed_at = now(), attempt_count = attempt_count + 1
-       WHERE id = (
-         SELECT cm.id
-         FROM campaign_messages cm
-         JOIN campaigns c ON c.id = cm.campaign_id
-         JOIN telegram_accounts a ON a.id = cm.account_id
-         WHERE cm.status = 'pending'
-           AND cm.claimed_at IS NULL
-           AND c.deleted_at IS NULL
-           AND c.status IN ('scheduled', 'running')
-           AND a.deleted_at IS NULL
-           AND a.status = 'active'
-           AND a.connection_status = 'connected'
-           AND datetime(COALESCE(cm.scheduled_at, c.schedule_at)) <= datetime('now')
-           AND NOT EXISTS (
-             SELECT 1 FROM campaign_messages leased
-             WHERE leased.account_id = a.id AND leased.status = 'pending' AND leased.claimed_at IS NOT NULL
-           )
-           AND (CASE WHEN a.messages_sent_today_date = date('now') THEN a.messages_sent_today ELSE 0 END)
-               < CASE WHEN a.daily_message_limit > 0 AND a.daily_message_limit < $1 THEN a.daily_message_limit ELSE $1 END
-         ORDER BY COALESCE(cm.scheduled_at, c.schedule_at), cm.created_at
-         LIMIT 1
-       )
-       AND status = 'pending' AND claimed_at IS NULL
-       RETURNING id`,
+    const candidate = await client.query<{ message_id: string; account_id: string }>(
+      `SELECT cm.id AS message_id, a.id AS account_id
+       FROM campaign_messages cm
+       JOIN campaigns c ON c.id = cm.campaign_id
+       JOIN campaign_accounts ca ON ca.campaign_id = cm.campaign_id
+       JOIN telegram_accounts a ON a.id = ca.account_id
+       JOIN telegram_account_sessions s ON s.account_id = a.id
+       WHERE cm.status = 'pending'
+         AND cm.claimed_at IS NULL
+         AND c.deleted_at IS NULL
+         AND c.status IN ('scheduled', 'running')
+         AND a.deleted_at IS NULL
+         AND (a.status = 'active' OR (
+           a.status = 'cooldown' AND a.cooldown_until IS NOT NULL
+           AND datetime(a.cooldown_until) <= datetime('now')
+         ))
+         AND a.connection_status = 'connected'
+         AND datetime(COALESCE(cm.scheduled_at, c.schedule_at)) <= datetime('now')
+         AND NOT EXISTS (
+           SELECT 1 FROM campaign_messages leased
+           WHERE leased.account_id = a.id AND leased.status = 'pending' AND leased.claimed_at IS NOT NULL
+         )
+         AND (CASE WHEN a.messages_sent_today_date = date('now') THEN a.messages_sent_today ELSE 0 END)
+             < CASE WHEN a.daily_message_limit > 0 AND a.daily_message_limit < $1 THEN a.daily_message_limit ELSE $1 END
+       ORDER BY COALESCE(cm.scheduled_at, c.schedule_at), cm.created_at,
+         CASE WHEN a.id = cm.account_id THEN 0 ELSE 1 END,
+         CASE WHEN a.messages_sent_today_date = date('now') THEN a.messages_sent_today ELSE 0 END,
+         a.created_at, a.id
+       LIMIT 1`,
       [CAMPAIGN_DAILY_LIMIT],
     )
+    if (!candidate.rows[0]) return null
+    const { message_id: messageId, account_id: accountId } = candidate.rows[0]
+    const claimed = await client.query<{ id: string }>(
+      `UPDATE campaign_messages SET account_id = $2, claimed_at = now(), failure_reason = '',
+         attempt_count = attempt_count + 1
+       WHERE id = $1 AND status = 'pending' AND claimed_at IS NULL
+       RETURNING id`,
+      [messageId, accountId],
+    )
     if (!claimed.rows[0]) return null
+    await client.query(
+      `UPDATE telegram_accounts SET status = 'active', cooldown_until = NULL
+       WHERE id = $1 AND status = 'cooldown' AND datetime(cooldown_until) <= datetime('now')`,
+      [accountId],
+    )
 
     const job = await client.query<DeliveryJob>(
       `SELECT cm.id, cm.campaign_id, c.name AS campaign_name, cm.account_id,
@@ -85,7 +101,11 @@ async function recordSkipped(job: DeliveryJob, reason: string) {
   })
 }
 
-async function recordFailure(job: DeliveryJob, reason: string, pauseCampaign: boolean) {
+type UnavailableAccount = {
+  status: 'inactive' | 'restricted'
+}
+
+async function recordFailure(job: DeliveryJob, reason: string, unavailableAccount?: UnavailableAccount) {
   await inTransaction(async (client) => {
     await client.query(
       `UPDATE campaign_messages SET status = 'failed', failure_reason = $2, updated_at = now()
@@ -97,14 +117,15 @@ async function recordFailure(job: DeliveryJob, reason: string, pauseCampaign: bo
        WHERE campaign_id = $1 AND recipient_id = $2 AND status = 'queued'`,
       [job.campaign_id, job.recipient_id],
     )
-    if (pauseCampaign) {
+    if (unavailableAccount) {
       await client.query(
-        `UPDATE campaigns SET status = 'paused', updated_at = now() WHERE id = $1`,
-        [job.campaign_id],
+        `UPDATE telegram_accounts SET status = $2, connection_status = 'disconnected',
+           cooldown_until = NULL, updated_at = now()
+         WHERE id = $1 AND deleted_at IS NULL`,
+        [job.account_id, unavailableAccount.status],
       )
-    } else {
-      await finalizeCampaignIfDone(client, job.campaign_id)
     }
+    await finalizeCampaignIfDone(client, job.campaign_id)
     await client.query(
       `INSERT INTO message_logs (id, campaign_message_id, account_id, recipient_id, event_type, details)
        VALUES ($1, $2, $3, $4, 'campaign_message_failed', json_object('message', $5))`,
@@ -113,22 +134,35 @@ async function recordFailure(job: DeliveryJob, reason: string, pauseCampaign: bo
   })
 }
 
-async function pauseBeforeDelivery(job: DeliveryJob, reason: string) {
+async function deferForAccount(job: DeliveryJob, reason: string, retryAfterSeconds?: number) {
+  const cooldownSeconds = retryAfterSeconds === undefined
+    ? undefined
+    : Number.isFinite(retryAfterSeconds)
+      ? Math.min(Math.max(1, Math.ceil(retryAfterSeconds)), 31_536_000)
+      : 60
+  const cooldownUntil = cooldownSeconds === undefined
+    ? null
+    : new Date(Date.now() + cooldownSeconds * 1000).toISOString()
   await inTransaction(async (client) => {
     await client.query(
       `UPDATE campaign_messages SET claimed_at = NULL, failure_reason = $2, updated_at = now()
        WHERE id = $1 AND status = 'pending'`,
-      [job.id, reason],
+      [job.id, reason.slice(0, 500)],
     )
     await client.query(
-      `UPDATE campaigns SET status = 'paused', updated_at = now()
-       WHERE id = $1 AND status IN ('scheduled', 'running')`,
-      [job.campaign_id],
+      `UPDATE telegram_accounts SET status = $2, connection_status = $3, cooldown_until = $4, updated_at = now()
+       WHERE id = $1 AND deleted_at IS NULL`,
+      [
+        job.account_id,
+        cooldownSeconds === undefined ? 'inactive' : 'cooldown',
+        cooldownSeconds === undefined ? 'disconnected' : 'connected',
+        cooldownUntil,
+      ],
     )
     await client.query(
       `INSERT INTO message_logs (id, campaign_message_id, account_id, recipient_id, event_type, details)
-       VALUES ($1, $2, $3, $4, 'campaign_delivery_paused', json_object('message', $5))`,
-      [randomUUID(), job.id, job.account_id, job.recipient_id, reason],
+       VALUES ($1, $2, $3, $4, 'campaign_account_unavailable', json_object('message', $5))`,
+      [randomUUID(), job.id, job.account_id, job.recipient_id, reason.slice(0, 500)],
     )
   })
 }
@@ -152,7 +186,7 @@ async function recordSuccess(job: DeliveryJob, result: { telegramMessageId: stri
       [job.recipient_id, result.telegramUserId],
     )
     await client.query(
-      `UPDATE telegram_accounts SET status = 'active', connection_status = 'connected',
+      `UPDATE telegram_accounts SET status = 'active', connection_status = 'connected', cooldown_until = NULL,
          messages_sent_today = CASE
            WHEN messages_sent_today_date = date('now') THEN messages_sent_today + 1 ELSE 1 END,
          messages_sent_today_date = date('now'), total_messages_sent = total_messages_sent + 1,
@@ -213,7 +247,7 @@ async function processNextMessage() {
       return
     }
     if (!job.phone_number) {
-      await recordFailure(job, 'Recipient has no phone number; no message was sent.', false)
+      await recordFailure(job, 'Recipient has no phone number; no message was sent.')
       return
     }
 
@@ -230,12 +264,19 @@ async function processNextMessage() {
     }
     const reason = error instanceof TelegramIntegrationError ? error.message : 'Telegram message delivery failed unexpectedly.'
     if (error instanceof TelegramIntegrationError && error.status === 409 && reason === TELEGRAM_RECONNECT_REQUIRED) {
-      await pauseBeforeDelivery(job, reason)
+      await deferForAccount(job, reason)
       return
     }
-    const shouldPause = error instanceof TelegramIntegrationError
-      && (error.status === 429 || error.status === 403 || error.status === 409 || error.status >= 500)
-    await recordFailure(job, reason, shouldPause)
+    if (error instanceof TelegramIntegrationError && error.status === 429) {
+      await deferForAccount(job, reason, error.retryAfterSeconds ?? 60)
+      return
+    }
+    const unavailableAccount = error instanceof TelegramIntegrationError && error.status === 403
+      ? { status: 'restricted' as const }
+      : error instanceof TelegramIntegrationError && error.status >= 500
+        ? { status: 'inactive' as const }
+        : undefined
+    await recordFailure(job, reason, unavailableAccount)
   } finally {
     processing = false
   }
@@ -258,12 +299,6 @@ export async function recoverInterruptedCampaignMessages() {
            failure_reason = 'Delivery status is unknown after a server restart; verify in Telegram before retrying.',
            updated_at = now()
        WHERE status = 'pending' AND claimed_at IS NOT NULL`,
-    )
-    await client.query(
-      `UPDATE campaigns SET status = 'paused', updated_at = now()
-       WHERE status = 'running'
-         AND EXISTS (SELECT 1 FROM campaign_messages WHERE campaign_id = campaigns.id AND status = 'failed')
-         AND EXISTS (SELECT 1 FROM campaign_messages WHERE campaign_id = campaigns.id AND status = 'pending')`,
     )
     await client.query(
       `UPDATE campaigns SET status = 'completed', updated_at = now()

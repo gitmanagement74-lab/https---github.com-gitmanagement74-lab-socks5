@@ -20,7 +20,7 @@ const pendingLogins = new Map<string, {
 const connectedClients = new Map<string, TelegramClient>()
 
 export class TelegramIntegrationError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly retryAfterSeconds?: number) {
     super(message)
   }
 }
@@ -247,7 +247,7 @@ function telegramError(error: unknown) {
   if (error instanceof PhoneNumberBannedError) return new TelegramIntegrationError(403, 'Telegram does not allow this phone number to sign in.')
   if (error instanceof PhoneNumberFloodError) return new TelegramIntegrationError(429, 'Telegram is temporarily limiting login attempts for this phone number.')
   if (error instanceof FloodWaitError) {
-    return new TelegramIntegrationError(429, `Telegram asked this account to wait ${error.seconds} seconds before trying again.`)
+    return new TelegramIntegrationError(429, `Telegram asked this account to wait ${error.seconds} seconds before trying again.`, error.seconds)
   }
   if (error instanceof Error && /PHONE_NUMBER_UNOCCUPIED|AUTH_SIGN_UP_REQUIRED/i.test(error.message)) {
     return new TelegramIntegrationError(400, 'This phone number is not registered with Telegram. Account sign-up is not supported here.')

@@ -189,6 +189,11 @@ th:last-child,td:last-child { padding-right: 14px; }
 .account-toolbar { min-height: 59px; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 0 14px; border-bottom: 1px solid #252933; }
 .account-toolbar .search-field { width: min(440px,65%); }
 .account-toolbar > span { color: #7e8593; font-size: 9.5px; }
+.bulk-action-bar { min-height: 48px; display: flex; align-items: center; gap: 9px; padding: 8px 14px; border-bottom: 1px solid #252933; background: #171a21; }
+.bulk-action-bar > span { margin-right: auto; color: #c3c9d5; font-size: 10px; }
+.bulk-action-bar label { display: flex; align-items: center; gap: 7px; color: #9da4b2; font-size: 9.5px; }
+.bulk-action-bar input[type="number"] { width: 58px; height: 29px; padding: 0 6px; border: 1px solid #343946; border-radius: 5px; color: #e1e5ed; background: #11141a; font-size: 10px; }
+.selection-checkbox { width: 14px; height: 14px; margin: 0; accent-color: #5789f3; cursor: pointer; vertical-align: middle; }
 .account-login-copy { grid-column: 1 / -1; margin: 0; color: #969eaf; font-size: 10px; line-height: 1.6; }
 .list-toolbar { min-height: 59px; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 0 14px; border-bottom: 1px solid #252933; }
 .search-field { width: min(300px,50%); height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 9px; border: 1px solid #2d313b; border-radius: 6px; color: #858c9b; background: #171a21; }
@@ -329,6 +334,8 @@ th:last-child,td:last-child { padding-right: 14px; }
   .account-stats strong { font-size: 16px; }
   .account-toolbar { align-items: stretch; flex-direction: column; padding: 11px; }
   .account-toolbar .search-field { width: 100%; }
+  .bulk-action-bar { flex-wrap: wrap; }
+  .bulk-action-bar > span { flex-basis: 100%; }
   .search-field { width: 100%; }
   .toolbar-actions { justify-content: flex-end; }
   .coming-soon { margin: 14px auto; padding: 34px 18px; }
