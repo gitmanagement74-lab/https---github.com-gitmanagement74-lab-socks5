@@ -15,7 +15,7 @@
     "build": "tsc -b && tsc -p tsconfig.server.json --noEmit false --outDir build && vite build",
     "typecheck:server": "tsc -p tsconfig.server.json --noEmit",
     "lint": "oxlint",
-    "test": "tsx --test server/campaignAssignment.test.ts",
+    "test": "tsx --test server/campaignAssignment.test.ts server/inboxCutoff.test.ts server/messagePersonalization.test.ts tests/zipPhoneNumbers.test.ts",
     "preview": "vite preview",
     "start": "node build/server/index.js"
   },

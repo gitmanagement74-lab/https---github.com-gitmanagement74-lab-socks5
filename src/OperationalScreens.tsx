@@ -453,11 +453,11 @@ function InboxPage({ accounts }: { accounts: TelegramAccount[] }) {
   }
 
   return <>
-    <PageTitle eyebrow="TELEGRAM MESSAGES" title="Inbox" description="View synced conversations from all accounts in one list. Threads stay account-specific, and unread conversations appear first." action={<button className="button button-secondary" onClick={() => void loadConversations()}><RefreshCw size={15} /> Refresh</button>} />
+    <PageTitle eyebrow="TELEGRAM MESSAGES" title="Inbox" description="View new conversations from all accounts in one list. Only messages from each account’s first connection onward are imported; earlier history is not shown." action={<button className="button button-secondary" onClick={() => void loadConversations()}><RefreshCw size={15} /> Refresh</button>} />
     <div className="notice"><LockKeyhole size={16} /><span>Messages are fetched only when you sync/open a conversation. Replies are sent only when you press Send. No bulk or automated messaging is performed here.</span></div>
     <ErrorNotice error={error} />
     {notice && <div className="success-notice"><Check size={15} />{notice}<button className="icon-button" aria-label="Dismiss" onClick={() => setNotice('')}><X size={14} /></button></div>}
-    {!connectedAccounts.length && <div className="notice"><Bot size={16} /><span>No connected Telegram accounts. Previously synced threads remain visible, but connect an account to sync or reply.</span></div>}
+    {!connectedAccounts.length && <div className="notice"><Bot size={16} /><span>No connected Telegram accounts. Threads synced since connection remain visible; connect an account to sync new messages or reply.</span></div>}
     <section className="panel inbox-panel">
       <div className="inbox-toolbar"><span>{connectedAccounts.length} connected account{connectedAccounts.length === 1 ? '' : 's'} · showing {visibleConversations.length} of {totalConversations} conversations</span><button className="button button-primary" onClick={() => void sync()} disabled={!connectedAccounts.length || syncing}><RefreshCw size={15} />{syncing ? syncProgress || 'Syncing…' : 'Sync all connected'}</button></div>
       <div className="inbox-layout">
@@ -647,7 +647,7 @@ function TemplatesPage() {
 
   return <>
     <PageTitle eyebrow="MESSAGING TOOLS" title="Message Templates" description="Create and reuse saved message text. Templates do not send messages on their own." />
-    <div className="notice"><MessageSquareText size={16} /><span>Choose a saved template or write a custom message when setting up a campaign.</span></div>
+    <div className="notice"><MessageSquareText size={16} /><span>Choose a saved template or write a custom message when setting up a campaign. Spintax picks one option per sent message; {'{{name}}'} and {'{{link}}'} are filled at delivery.</span></div>
     <ErrorNotice error={error} />
     <div className="content-grid module-grid">
       <section className="panel module-card">
@@ -655,7 +655,7 @@ function TemplatesPage() {
         <form className="module-form" onSubmit={(event) => void save(event)}>
           <label className="field full">Template name<input value={name} onChange={(event) => setName(event.target.value)} required maxLength={160} /></label>
           <label className="field full">Category<input value={category} onChange={(event) => setCategory(event.target.value)} maxLength={80} placeholder="Support, follow-up, etc." /></label>
-          <label className="field full">Message text<textarea value={body} onChange={(event) => setBody(event.target.value)} required maxLength={5000} rows={7} /></label>
+          <label className="field full">Message text<textarea value={body} onChange={(event) => setBody(event.target.value)} required maxLength={5000} rows={7} /><small>Spintax: {'{Hi|Hello|Hey}'} picks one option per message. Variables: {'{{name}}'} is the recipient name; {'{{link}}'} is the campaign URL.</small></label>
           <button className="button button-primary full" type="submit" disabled={busy}>{busy ? 'Saving…' : editing ? 'Save changes' : 'Save template'}</button>
         </form>
       </section>

@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 import { ApiError, apiRequest, jsonBody } from './api'
 import { parseCsv } from './csv'
+import { extractPhoneNumbersFromZip } from './zipPhoneNumbers'
 import { OperationalScreen, PublicLeadForm } from './OperationalScreens'
 import './App.css'
 
@@ -39,7 +40,7 @@ type ProxyInput = Pick<ProxyEntry, 'host' | 'port' | 'protocol' | 'country' | 'c
 type TelegramAccountInput = Pick<TelegramAccount, 'accountName' | 'phoneNumber'>
 type RecipientInput = Pick<Recipient, 'name' | 'phoneNumber'>
 type CampaignInput = {
-  name: string; description: string; message: string; recipientIds: string[]; accountIds: string[]; scheduleAt: string
+  name: string; description: string; message: string; link: string; recipientIds: string[]; accountIds: string[]; scheduleAt: string
 }
 type Screen = 'Dashboard' | 'Telegram Accounts' | 'Proxies / Connection Settings' | 'Campaigns' | 'Recipients' | 'Warmup & Account Health' | 'Phone Checker' | 'Logs' | 'Inbox' | 'Agent Links' | 'Message Templates' | 'Reports' | 'Settings' | 'Users & Roles' | 'Activity History'
 type Dialog = 'proxy' | 'telegramAccount' | 'recipient' | 'campaign' | null
@@ -214,6 +215,15 @@ function App() {
     )
   }
 
+  async function importTelegramAccounts(phoneNumbers: string[]) {
+    const result = await apiRequest<{ imported: number; skipped: number }>('/api/telegram-accounts/import', {
+      method: 'POST',
+      body: jsonBody({ phoneNumbers }),
+    })
+    await refreshWorkspace()
+    return result
+  }
+
   function setTelegramDailyLimit(account: TelegramAccount, dailyMessageLimit: number) {
     return mutate(`Updated ${account.accountName} daily message limit to ${dailyMessageLimit}`, () =>
       apiRequest(`/api/telegram-accounts/${account.id}/daily-limit`, {
@@ -384,7 +394,7 @@ function App() {
 
   function renderContent() {
     if (screen === 'Dashboard') return <Dashboard name={user?.name ?? 'Admin'} workspace={workspace} totals={totals} onNavigate={setScreen} onExport={() => void exportWorkspace()} showSetup={showSetup} onDismissSetup={() => setShowSetup(false)} />
-    if (screen === 'Telegram Accounts') return <TelegramAccounts accounts={workspace.accounts} onAdd={() => setDialog('telegramAccount')} onRemove={removeTelegramAccount} onRefresh={refreshWorkspace} onToast={setToast} onSetDailyLimit={setTelegramDailyLimit} onSetBulkDailyLimit={setTelegramDailyLimitBulk} />
+    if (screen === 'Telegram Accounts') return <TelegramAccounts accounts={workspace.accounts} onAdd={() => setDialog('telegramAccount')} onImportZip={importTelegramAccounts} onRemove={removeTelegramAccount} onRefresh={refreshWorkspace} onToast={setToast} onSetDailyLimit={setTelegramDailyLimit} onSetBulkDailyLimit={setTelegramDailyLimitBulk} />
     if (screen === 'Proxies / Connection Settings') return <Proxies proxies={workspace.proxies} onAdd={() => setDialog('proxy')} onRemove={removeProxy} onCheck={checkProxy} onImport={importProxies} />
     if (screen === 'Recipients') return <Recipients recipients={visibleRecipients} total={totals.recipients} eligible={totals.eligible} query={query} setQuery={setQuery} onAdd={() => setDialog('recipient')} onImport={importRecipients} onExport={exportRecipients} onRemove={removeRecipient} onBulkRemove={removeRecipients} onConsentChange={changeConsent} />
     if (screen === 'Campaigns') return <Campaigns campaigns={workspace.campaigns} recipients={workspace.recipients} accounts={workspace.accounts} onAdd={() => setDialog('campaign')} onUpdate={updateCampaign} onDelete={removeCampaign} />
@@ -489,7 +499,7 @@ function Proxies({ proxies, onAdd, onRemove, onCheck, onImport }: { proxies: Pro
   </>
 }
 
-function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast, onSetDailyLimit, onSetBulkDailyLimit }: { accounts: TelegramAccount[]; onAdd: () => void; onRemove: (account: TelegramAccount) => void; onRefresh: () => Promise<void>; onToast: (message: string) => void; onSetDailyLimit: (account: TelegramAccount, limit: number) => Promise<string>; onSetBulkDailyLimit: (accountIds: string[], limit: number) => Promise<string> }) {
+function TelegramAccounts({ accounts, onAdd, onImportZip, onRemove, onRefresh, onToast, onSetDailyLimit, onSetBulkDailyLimit }: { accounts: TelegramAccount[]; onAdd: () => void; onImportZip: (phoneNumbers: string[]) => Promise<{ imported: number; skipped: number }>; onRemove: (account: TelegramAccount) => void; onRefresh: () => Promise<void>; onToast: (message: string) => void; onSetDailyLimit: (account: TelegramAccount, limit: number) => Promise<string>; onSetBulkDailyLimit: (accountIds: string[], limit: number) => Promise<string> }) {
   const [query, setQuery] = useState('')
   const [loginAccount, setLoginAccount] = useState<TelegramAccount | null>(null)
   const [loginStep, setLoginStep] = useState<'starting' | 'connect' | 'code' | 'password'>('starting')
@@ -502,6 +512,7 @@ function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast, onSet
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([])
   const [bulkDailyLimitDraft, setBulkDailyLimitDraft] = useState('20')
   const [savingBulkLimit, setSavingBulkLimit] = useState(false)
+  const [importingZip, setImportingZip] = useState(false)
   const normalizedQuery = query.trim().toLowerCase()
   const visibleAccounts = accounts.filter((account) =>
     [account.accountName, account.phoneNumber, account.username, account.telegramUserId]
@@ -616,6 +627,28 @@ function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast, onSet
     if (!error) setSelectedAccountIds([])
   }
 
+  async function importZip(file: File) {
+    setImportingZip(true)
+    try {
+      const { phoneNumbers, unmatchedEntries } = await extractPhoneNumbersFromZip(file)
+      if (!phoneNumbers.length) {
+        throw new Error('No international phone numbers were found in the ZIP filenames.')
+      }
+      const confirmed = window.confirm(
+        `Found ${phoneNumbers.length} unique international phone number(s). Import them as disconnected account records? Only ZIP filenames are read; session contents are ignored. Each account must be connected using the normal Telegram sign-in flow.`,
+      )
+      if (!confirmed) return
+
+      const result = await onImportZip(phoneNumbers)
+      const unmatchedMessage = unmatchedEntries ? ` Ignored ${unmatchedEntries} file(s) without a phone number in the filename.` : ''
+      onToast(`Imported ${result.imported} account(s); skipped ${result.skipped} duplicate(s).${unmatchedMessage}`)
+    } catch (error) {
+      onToast(errorText(error))
+    } finally {
+      setImportingZip(false)
+    }
+  }
+
   const allVisibleAccountsSelected = visibleAccounts.length > 0
     && visibleAccounts.every((account) => selectedAccountIds.includes(account.id))
   function toggleVisibleAccounts(checked: boolean) {
@@ -626,8 +659,8 @@ function TelegramAccounts({ accounts, onAdd, onRemove, onRefresh, onToast, onSet
   }
 
   return <>
-    <PageTitle eyebrow="CONNECTIONS" title="Telegram Accounts" description="Manage account records and review their connection status." action={<button className="button button-primary" onClick={onAdd}><Plus size={16} /> Add Account</button>} />
-    <div className="notice"><LockKeyhole size={16} /><span>Connect using Telegram API credentials configured locally. Login codes and two-step passwords are entered here but never stored. Set each account’s daily campaign limit from 1 to 20 messages.</span></div>
+    <PageTitle eyebrow="CONNECTIONS" title="Telegram Accounts" description="Manage account records and review their connection status." action={<div className="row-actions"><label className="button button-secondary file-button"><ArrowDownToLine size={15} />{importingZip ? 'Reading ZIP…' : 'Import ZIP'}<input type="file" accept=".zip,application/zip" disabled={importingZip} onChange={(event) => { const file = event.target.files?.[0]; event.currentTarget.value = ''; if (file) void importZip(file) }} /></label><button className="button button-primary" onClick={onAdd}><Plus size={16} /> Add Account</button></div>} />
+    <div className="notice"><LockKeyhole size={16} /><span>ZIP import reads phone numbers from filenames only; session contents are ignored. Imported accounts must be connected through the normal Telegram sign-in flow. Login codes and two-step passwords are never stored.</span></div>
     <div className="account-stats">
       <div><span>Total accounts</span><strong>{accounts.length}</strong></div>
       <div><span>Connected</span><strong className="green-text">{connected}</strong></div>
@@ -791,6 +824,8 @@ function FormDialog({ type, onClose, onProxy, onTelegramAccount, onRecipient, on
   const eligibleRecipients = recipients.filter((recipient) => recipient.consent && recipient.phoneNumber)
   const sendAccounts = accounts.filter((account) => account.hasSession && account.status === 'active' && account.connectionStatus === 'connected')
   const selectedTemplate = templates.find((template) => template.id === selectedTemplateId)
+  const activeCampaignMessage = messageMode === 'template' ? selectedTemplate?.body ?? '' : customMessage
+  const campaignLinkRequired = type === 'campaign' && /\{\{\s*link\s*\}\}/i.test(activeCampaignMessage)
   useEffect(() => {
     if (type !== 'campaign') return
     let active = true
@@ -833,6 +868,7 @@ function FormDialog({ type, onClose, onProxy, onTelegramAccount, onRecipient, on
     } else {
       const name = value('name')
       const message = messageMode === 'template' ? selectedTemplate?.body ?? '' : value('message')
+      const link = value('link')
       if (!name) { setError('Campaign name is required.'); return }
       if (!selectedAccountIds.length) { setError('Choose at least one authenticated Telegram account.'); return }
       if (!selectedRecipientIds.length) { setError('Select at least one eligible recipient.'); return }
@@ -850,6 +886,7 @@ function FormDialog({ type, onClose, onProxy, onTelegramAccount, onRecipient, on
         name,
         description: value('description'),
         message,
+        link,
         recipientIds: selectedRecipientIds,
         accountIds: selectedAccountIds,
         scheduleAt: scheduleAt.toISOString(),
@@ -869,7 +906,8 @@ function FormDialog({ type, onClose, onProxy, onTelegramAccount, onRecipient, on
         <label className="field full">Campaign name<input name="name" required maxLength={200} placeholder="e.g. Product update" autoFocus /></label>
         <label className="field full">Message source<select value={messageMode} onChange={(event) => setMessageMode(event.target.value as 'custom' | 'template')}><option value="custom">Custom message</option><option value="template" disabled={!templates.some((template) => template.body.length <= 4096)}>Saved template</option></select>{templateLoadError && <small>Could not load templates: {templateLoadError}</small>}</label>
         {messageMode === 'template' && <label className="field full">Choose template<select value={selectedTemplateId} onChange={(event) => setSelectedTemplateId(event.target.value)} required><option value="" disabled>Select a saved template</option>{templates.map((template) => <option value={template.id} key={template.id} disabled={template.body.length > 4096}>{template.name}{template.category ? ` · ${template.category}` : ''}{template.body.length > 4096 ? ' · too long for Telegram' : ''}</option>)}</select>{!templates.length && <small>No saved templates yet. Create one in Message Templates or use a custom message.</small>}</label>}
-        <label className="field full">Message<textarea name="message" rows={5} maxLength={4096} required={messageMode === 'custom'} readOnly={messageMode === 'template'} value={messageMode === 'template' ? selectedTemplate?.body ?? '' : customMessage} onChange={(event) => setCustomMessage(event.target.value)} placeholder={messageMode === 'template' ? 'Choose a saved template to preview its message.' : 'Write the Telegram message to send.'} />{messageMode === 'template' && <small>The selected template text is copied into this campaign. Later template edits will not change scheduled campaigns.</small>}</label>
+        <label className="field full">Message<textarea name="message" rows={5} maxLength={4096} required={messageMode === 'custom'} readOnly={messageMode === 'template'} value={messageMode === 'template' ? selectedTemplate?.body ?? '' : customMessage} onChange={(event) => setCustomMessage(event.target.value)} placeholder={messageMode === 'template' ? 'Choose a saved template to preview its message.' : 'Write the Telegram message to send.'} />{messageMode === 'template' && <small>The selected template text is copied into this campaign. Later template edits will not change scheduled campaigns.</small>}<small>Spintax: {'{Hi|Hello|Hey}'} picks one option per message. Variables: {'{{name}}'} is the recipient name; {'{{link}}'} is the campaign URL.</small></label>
+        <label className="field full">Campaign URL for {'{{link}}'}<input name="link" type="url" maxLength={2048} required={campaignLinkRequired} placeholder="https://example.com/offer" /><small>Required only when the message uses {'{{link}}'}.</small></label>
         <div className="field full">
           <span className="field-label">Telegram accounts ({selectedAccountIds.length} selected)</span>
           <div className="recipient-picker-actions">

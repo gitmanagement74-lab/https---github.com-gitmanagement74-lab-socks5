@@ -4,6 +4,7 @@ import { SessionPasswordNeededError, PhoneCodeExpiredError, PhoneCodeInvalidErro
 import { StringSession } from 'teleproto/sessions'
 import { env } from './env.js'
 import { pool } from './db.js'
+import { isMessageAtOrAfterInboxStart } from './inboxCutoff.js'
 
 const SESSION_KEY_VERSION = 'aes-256-gcm-v1'
 const LOGIN_TTL_MS = 10 * 60 * 1000
@@ -319,7 +320,8 @@ export async function restorePreviouslyConnectedTelegramAccounts() {
       if (!restored) throw new Error('No saved Telegram session was available.')
       await pool.query(
         `UPDATE telegram_accounts SET telegram_user_id = $2, username = $3, status = 'active',
-           connection_status = 'connected', last_activity_at = now(), updated_at = now()
+           connection_status = 'connected', last_activity_at = now(),
+           inbox_sync_started_at = COALESCE(inbox_sync_started_at, now()), updated_at = now()
          WHERE id = $1 AND deleted_at IS NULL`,
         [id, restored.telegramUserId, restored.username || null],
       )
@@ -357,11 +359,12 @@ function messageTimestamp(value: unknown) {
   return Number.isNaN(timestamp) ? new Date().toISOString() : new Date(timestamp).toISOString()
 }
 
-export async function listTelegramInboxDialogs(accountId: string) {
+export async function listTelegramInboxDialogs(accountId: string, inboxStartedAt: string) {
   const client = await inboxClient(accountId)
   try {
     const dialogs = await client.getDialogs({ limit: 100 })
-    return dialogs.filter((dialog) => dialog.isUser && dialog.id).map((dialog) => ({
+    return dialogs.filter((dialog) => dialog.isUser && dialog.id && dialog.message?.date
+      && isMessageAtOrAfterInboxStart(messageTimestamp(dialog.message.date), inboxStartedAt)).map((dialog) => ({
       peerId: dialog.id!.toString(),
       title: dialog.name || dialog.title || 'Telegram user',
       username: dialog.entity && 'username' in dialog.entity && typeof dialog.entity.username === 'string'
@@ -390,12 +393,15 @@ async function findTelegramInboxDialog(accountId: string, peerId: string) {
   }
 }
 
-export async function getTelegramInboxMessages(accountId: string, peerId: string) {
+export async function getTelegramInboxMessages(accountId: string, peerId: string, inboxStartedAt: string) {
   const { client, dialog } = await findTelegramInboxDialog(accountId, peerId)
   if (!dialog.entity) throw new TelegramIntegrationError(404, 'Telegram conversation has no accessible user entity.')
   try {
     const messages = await client.getMessages(dialog.entity, { limit: 50 })
-    return messages.map((message) => ({
+    return messages.filter((message) => isMessageAtOrAfterInboxStart(
+      messageTimestamp(message.date),
+      inboxStartedAt,
+    )).map((message) => ({
       id: String(message.id),
       body: message.text ?? '',
       direction: message.out ? 'outgoing' as const : 'incoming' as const,

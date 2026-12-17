@@ -1,0 +1,1 @@
+ALTER TABLE campaigns ADD COLUMN campaign_link TEXT NOT NULL DEFAULT '';

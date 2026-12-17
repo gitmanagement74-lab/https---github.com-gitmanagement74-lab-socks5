@@ -43,6 +43,9 @@ const telegramAccountSchema = z.object({
   accountName: z.string().trim().min(1).max(120),
   phoneNumber: z.string().trim().regex(/^\+[1-9]\d{6,14}$/, 'Use an international phone number such as +15551234567.'),
 })
+const telegramAccountImportSchema = z.object({
+  phoneNumbers: z.array(z.string().regex(/^\+[1-9]\d{6,14}$/)).min(1).max(5000),
+})
 const telegramDailyLimitSchema = z.object({
   dailyMessageLimit: z.coerce.number().int().min(1).max(20),
 })
@@ -70,11 +73,30 @@ const campaignSchema = z.object({
   name: z.string().trim().min(1).max(200),
   description: z.string().trim().max(5000).default(''),
   message: z.string().trim().min(1).max(4096),
+  link: z.string().trim().max(2048).default(''),
   recipientIds: z.array(uuidSchema).min(1).max(1000)
     .refine((ids) => new Set(ids).size === ids.length, 'Select each recipient only once.'),
   accountIds: z.array(uuidSchema).min(1).max(500)
     .refine((ids) => new Set(ids).size === ids.length, 'Select each Telegram account only once.'),
   scheduleAt: z.string().datetime({ offset: true }),
+}).superRefine((value, context) => {
+  const variables = [...value.message.matchAll(/\{\{\s*([^{}]+?)\s*\}\}/g)]
+  for (const [, variable] of variables) {
+    if (!['name', 'link'].includes(variable.trim().toLowerCase())) {
+      context.addIssue({ code: 'custom', path: ['message'], message: `Unsupported message variable {{${variable}}}.` })
+    }
+  }
+  if (variables.some(([, variable]) => variable.trim().toLowerCase() === 'link') && !value.link) {
+    context.addIssue({ code: 'custom', path: ['link'], message: 'Enter a campaign URL to use {{link}}.' })
+  }
+  if (value.link) {
+    try {
+      const url = new URL(value.link)
+      if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Unsupported URL protocol.')
+    } catch {
+      context.addIssue({ code: 'custom', path: ['link'], message: 'Enter a valid http or https campaign URL.' })
+    }
+  }
 })
 const warmupPlanSchema = z.object({
   accountId: uuidSchema,
@@ -535,6 +557,45 @@ app.patch('/api/telegram-accounts/bulk-daily-limit', requireRoles('admin'), asyn
   res.json({ updated })
 })
 
+app.post('/api/telegram-accounts/import', requireRoles('admin'), async (req: ApiRequest, res) => {
+  const input = telegramAccountImportSchema.parse(req.body)
+  const phoneNumbers = [...new Set(input.phoneNumbers)]
+  const result = await inTransaction(async (client) => {
+    const placeholders = phoneNumbers.map((_, index) => `$${index + 1}`).join(', ')
+    const existing = await client.query<{ phone_number: string | null }>(
+      `SELECT phone_number FROM telegram_accounts
+       WHERE deleted_at IS NULL AND phone_number IN (${placeholders})`,
+      phoneNumbers,
+    )
+    const existingNumbers = new Set(
+      existing.rows.flatMap((account) => account.phone_number ? [account.phone_number] : []),
+    )
+    let imported = 0
+    for (const phoneNumber of phoneNumbers) {
+      if (existingNumbers.has(phoneNumber)) continue
+      await client.query(
+        `INSERT INTO telegram_accounts (id, account_name, phone_number, status, connection_status)
+         VALUES ($1, $2, $3, 'authentication_required', 'disconnected')`,
+        [randomUUID(), phoneNumber, phoneNumber],
+      )
+      imported += 1
+    }
+    const skipped = input.phoneNumbers.length - imported
+    if (imported > 0) {
+      await writeActivity(
+        client,
+        req.user!.id,
+        'telegram_account.imported',
+        'telegram_account',
+        null,
+        `Imported ${imported} disconnected Telegram account record(s) from ZIP filenames`,
+      )
+    }
+    return { imported, skipped }
+  })
+  res.status(201).json(result)
+})
+
 app.post('/api/telegram-accounts', requireRoles('admin'), async (req: ApiRequest, res) => {
   const input = telegramAccountSchema.parse(req.body)
   const account = await inTransaction(async (client) => {
@@ -578,7 +639,8 @@ app.post('/api/telegram-accounts/:id/connect', requireRoles('admin'), telegramAu
     await inTransaction(async (client) => {
       await client.query(
         `UPDATE telegram_accounts SET telegram_user_id = $2, username = $3, status = 'active',
-           connection_status = 'connected', last_activity_at = now(), updated_at = now()
+           connection_status = 'connected', last_activity_at = now(),
+           inbox_sync_started_at = COALESCE(inbox_sync_started_at, now()), updated_at = now()
          WHERE id = $1 AND deleted_at IS NULL`,
         [id, restored.telegramUserId, restored.username || null],
       )
@@ -613,7 +675,8 @@ app.post('/api/telegram-accounts/:id/verify', requireRoles('admin'), telegramAut
     await inTransaction(async (client) => {
       const update = await client.query(
         `UPDATE telegram_accounts SET telegram_user_id = $2, username = $3, status = 'active',
-           connection_status = 'connected', last_activity_at = now(), updated_at = now()
+           connection_status = 'connected', last_activity_at = now(),
+           inbox_sync_started_at = COALESCE(inbox_sync_started_at, now()), updated_at = now()
          WHERE id = $1 AND deleted_at IS NULL`,
         [id, result.telegramUserId, result.username || null],
       )
@@ -1066,6 +1129,8 @@ app.get('/api/inbox/conversations', requireRoles('admin', 'campaign_manager'), a
     FROM conversations c
     JOIN telegram_accounts a ON a.id = c.account_id AND a.deleted_at IS NULL
     WHERE c.account_id IS NOT NULL AND c.telegram_peer_id != ''
+      AND a.inbox_sync_started_at IS NOT NULL
+      AND julianday(c.last_message_at) >= julianday(a.inbox_sync_started_at)
   `
   const total = await pool.query<{ count: number }>(`SELECT count(*) AS count ${scope}`)
   const { rows } = await pool.query<{
@@ -1100,12 +1165,16 @@ app.get('/api/inbox/conversations', requireRoles('admin', 'campaign_manager'), a
 
 app.post('/api/inbox/sync', requireRoles('admin', 'campaign_manager'), async (req: ApiRequest, res) => {
   const { accountId } = z.object({ accountId: uuidSchema }).parse(req.body)
-  const account = await pool.query<{ account_name: string }>(
-    'SELECT account_name FROM telegram_accounts WHERE id = $1 AND deleted_at IS NULL',
+  const account = await pool.query<{ account_name: string; inbox_sync_started_at: string }>(
+    `UPDATE telegram_accounts
+     SET inbox_sync_started_at = COALESCE(inbox_sync_started_at, now())
+     WHERE id = $1 AND deleted_at IS NULL
+     RETURNING account_name, inbox_sync_started_at`,
     [accountId],
   )
   if (!account.rowCount) throw new HttpError(404, 'Telegram account not found.')
-  const dialogs = await listTelegramInboxDialogs(accountId)
+  const inboxStartedAt = account.rows[0].inbox_sync_started_at
+  const dialogs = await listTelegramInboxDialogs(accountId, inboxStartedAt)
   await inTransaction(async (client) => {
     for (const dialog of dialogs) {
       const recipients = await client.query<{ id: string }>(
@@ -1157,13 +1226,16 @@ app.post('/api/inbox/sync', requireRoles('admin', 'campaign_manager'), async (re
 
 app.get('/api/inbox/conversations/:id/messages', requireRoles('admin', 'campaign_manager'), async (req, res) => {
   const id = uuidSchema.parse(req.params.id)
-  const conversation = await pool.query<{ account_id: string; telegram_peer_id: string }>(
-    'SELECT account_id, telegram_peer_id FROM conversations WHERE id = $1 AND telegram_peer_id != \'\'' ,
+  const conversation = await pool.query<{ account_id: string; telegram_peer_id: string; inbox_sync_started_at: string }>(
+    `SELECT c.account_id, c.telegram_peer_id, a.inbox_sync_started_at
+     FROM conversations c
+     JOIN telegram_accounts a ON a.id = c.account_id AND a.deleted_at IS NULL
+     WHERE c.id = $1 AND c.telegram_peer_id != ''`,
     [id],
   )
   if (!conversation.rows[0]) throw new HttpError(404, 'Conversation not found.')
-  const { account_id: accountId, telegram_peer_id: peerId } = conversation.rows[0]
-  const messages = await getTelegramInboxMessages(accountId, peerId)
+  const { account_id: accountId, telegram_peer_id: peerId, inbox_sync_started_at: inboxStartedAt } = conversation.rows[0]
+  const messages = await getTelegramInboxMessages(accountId, peerId, inboxStartedAt)
   await markTelegramInboxRead(accountId, peerId)
   await inTransaction(async (client) => {
     for (const message of messages) {
@@ -1184,8 +1256,9 @@ app.get('/api/inbox/conversations/:id/messages', requireRoles('admin', 'campaign
   })
   const saved = await pool.query(
     `SELECT id, direction, body, sent_at FROM conversation_messages
-     WHERE conversation_id = $1 ORDER BY sent_at ASC LIMIT 500`,
-    [id],
+     WHERE conversation_id = $1 AND julianday(sent_at) >= julianday($2)
+     ORDER BY sent_at ASC LIMIT 500`,
+    [id, inboxStartedAt],
   )
   res.json(saved.rows.map((row) => ({
     id: row.id, direction: row.direction, body: row.body, sentAt: row.sent_at,
@@ -1527,10 +1600,10 @@ app.post('/api/campaigns', requireRoles('admin', 'campaign_manager'), async (req
     }
 
     const created = await client.query<CampaignDbRow>(
-      `INSERT INTO campaigns (id, name, description, status, recipient_limit, schedule_at, created_by)
-       VALUES ($1, $2, $3, 'scheduled', $4, $5, $6)
+      `INSERT INTO campaigns (id, name, description, status, recipient_limit, schedule_at, created_by, campaign_link)
+       VALUES ($1, $2, $3, 'scheduled', $4, $5, $6, $7)
        RETURNING id, name, description, status, recipient_limit, schedule_at, created_at`,
-      [randomUUID(), input.name, input.description, input.recipientIds.length, scheduledAt.toISOString(), req.user!.id],
+      [randomUUID(), input.name, input.description, input.recipientIds.length, scheduledAt.toISOString(), req.user!.id, input.link],
     )
     const row = created.rows[0]
     for (const accountId of input.accountIds) {
@@ -1593,7 +1666,8 @@ app.patch('/api/campaigns/:id/status', requireRoles('admin', 'campaign_manager')
         if (!restored) continue
         await pool.query(
           `UPDATE telegram_accounts SET telegram_user_id = $2, username = $3, status = 'active',
-             connection_status = 'connected', last_activity_at = now(), updated_at = now()
+             connection_status = 'connected', last_activity_at = now(),
+             inbox_sync_started_at = COALESCE(inbox_sync_started_at, now()), updated_at = now()
            WHERE id = $1 AND deleted_at IS NULL`,
           [account.id, restored.telegramUserId, restored.username || null],
         )

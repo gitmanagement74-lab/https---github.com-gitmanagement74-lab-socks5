@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { inTransaction, pool, type DbClient } from './db.js'
+import { CampaignMessageRenderError, renderCampaignMessage } from './messagePersonalization.js'
 import { sendTelegramCampaignMessage, TELEGRAM_RECONNECT_REQUIRED, TelegramIntegrationError } from './telegram.js'
 
 const CAMPAIGN_DAILY_LIMIT = 20
@@ -10,6 +11,7 @@ type DeliveryJob = {
   id: string
   campaign_id: string
   campaign_name: string
+  campaign_link: string
   account_id: string
   recipient_id: string
   recipient_name: string
@@ -67,7 +69,8 @@ async function claimNextMessage() {
     )
 
     const job = await client.query<DeliveryJob>(
-      `SELECT cm.id, cm.campaign_id, c.name AS campaign_name, cm.account_id,
+      `SELECT cm.id, cm.campaign_id, c.name AS campaign_name, c.campaign_link,
+         cm.account_id,
          cm.recipient_id, trim(r.first_name || ' ' || r.last_name) AS recipient_name,
          r.phone_number, cm.body
        FROM campaign_messages cm
@@ -255,14 +258,16 @@ async function processNextMessage() {
       id: job.recipient_id,
       phoneNumber: job.phone_number,
       name: job.recipient_name,
-    }, job.body)
+    }, renderCampaignMessage(job.body, { name: job.recipient_name, link: job.campaign_link }))
     await recordSuccess(job, result)
   } catch (error) {
     if (!job) {
       console.error('Campaign delivery worker failed before claiming a message:', error)
       return
     }
-    const reason = error instanceof TelegramIntegrationError ? error.message : 'Telegram message delivery failed unexpectedly.'
+    const reason = error instanceof TelegramIntegrationError || error instanceof CampaignMessageRenderError
+      ? error.message
+      : 'Telegram message delivery failed unexpectedly.'
     if (error instanceof TelegramIntegrationError && error.status === 409 && reason === TELEGRAM_RECONNECT_REQUIRED) {
       await deferForAccount(job, reason)
       return
