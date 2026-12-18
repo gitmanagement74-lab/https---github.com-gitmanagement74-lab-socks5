@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
   Activity, AlertTriangle, ArrowDownToLine, Bot, Check, Clipboard, FileText,
   Inbox, Link2, LockKeyhole, MessageSquareText, Plus, RefreshCw, ShieldCheck,
@@ -346,6 +346,7 @@ function InboxPage({ accounts }: { accounts: TelegramAccount[] }) {
   const [syncProgress, setSyncProgress] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const messageHistoryRef = useRef<HTMLDivElement>(null)
 
   const loadConversations = useCallback(async (offset = 0, append = false) => {
     try {
@@ -394,6 +395,11 @@ function InboxPage({ accounts }: { accounts: TelegramAccount[] }) {
     return () => { active = false }
   }, [])
   const visibleConversations = useMemo(() => sortInboxConversations(conversations), [conversations])
+
+  useEffect(() => {
+    const history = messageHistoryRef.current
+    if (history) history.scrollTop = history.scrollHeight
+  }, [activeConversation?.id, messages])
 
   async function loadMoreConversations() {
     setLoadingMore(true)
@@ -468,7 +474,7 @@ function InboxPage({ accounts }: { accounts: TelegramAccount[] }) {
         <div className="conversation-detail">
           {!activeConversation ? <div className="module-empty"><Inbox size={20} /><strong>Select a conversation</strong><p>Messages from private chats appear here after sync.</p></div> : <>
             <div className="conversation-detail-heading"><div><strong>{activeConversation.username ? `@${activeConversation.username}` : activeConversation.title || `Telegram user ${activeConversation.peerId}`}</strong><span>{activeConversation.accountName}</span></div></div>
-            <div className="message-history">{loading ? <div className="module-empty">Loading messages…</div> : messages.map((message) => <div key={message.id} className={`chat-message ${message.direction}`}><p>{message.body || '(non-text message)'}</p><small>{formatDateTime(message.sentAt)}</small></div>)}</div>
+            <div className="message-history" ref={messageHistoryRef}>{loading ? <div className="module-empty">Loading messages…</div> : messages.map((message) => <div key={message.id} className={`chat-message ${message.direction}`}><p>{message.body || '(non-text message)'}</p><small>{formatDateTime(message.sentAt)}</small></div>)}</div>
             <form className="reply-form" onSubmit={(event) => void sendReply(event)}><textarea aria-label="Reply message" rows={2} maxLength={4096} value={reply} onChange={(event) => setReply(event.target.value)} placeholder="Write a reply…" /><button className="button button-primary" type="submit" disabled={!reply.trim() || sending}>{sending ? 'Sending…' : 'Send'}</button></form>
           </>}
         </div>

@@ -749,7 +749,7 @@ app.delete('/api/telegram-accounts/:id', requireRoles('admin'), async (req: ApiR
   await inTransaction(async (client) => {
     const result = await client.query(
       `UPDATE telegram_accounts
-       SET deleted_at = now(), updated_at = now(), enabled = false,
+       SET deleted_at = now(), updated_at = now(), enabled = false, telegram_user_id = NULL,
          status = 'disconnected', connection_status = 'disconnected'
        WHERE id = $1 AND deleted_at IS NULL
        RETURNING account_name`,

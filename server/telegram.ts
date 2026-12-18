@@ -21,7 +21,12 @@ const pendingLogins = new Map<string, {
 const connectedClients = new Map<string, TelegramClient>()
 
 export class TelegramIntegrationError extends Error {
-  constructor(readonly status: number, message: string, readonly retryAfterSeconds?: number) {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly retryAfterSeconds?: number,
+    readonly transient = false,
+  ) {
     super(message)
   }
 }
@@ -55,23 +60,27 @@ function telegramTransportError(error: unknown) {
   const timedOut = error instanceof Error && /timed out after \d+s/i.test(error.message)
 
   if (error instanceof Error && error.name === 'ProxyRejectedError') {
-    return new TelegramIntegrationError(502, 'The proxy rejected Telegram’s CONNECT request. Check that it allows TCP connections to Telegram data centers on port 443 and that its credentials are valid.')
+    return new TelegramIntegrationError(502, 'The proxy rejected Telegram’s CONNECT request. Check that it allows TCP connections to Telegram data centers on port 443 and that its credentials are valid.', undefined, true)
   }
   if (code === 'ECONNRESET') {
-    return new TelegramIntegrationError(502, 'The connection through the configured proxy was reset during Telegram’s MTProto handshake (ECONNRESET). The proxy provider or route to Telegram may be closing it; ask the provider whether this endpoint allows Telegram MTProto over TCP 443. API credentials have not yet been checked.')
+    return new TelegramIntegrationError(502, env.TELEGRAM_PROXY_URL
+      ? 'The connection through the configured proxy was reset during Telegram’s MTProto handshake (ECONNRESET). Check that the route allows Telegram MTProto over TCP 443. API credentials have not yet been checked.'
+      : 'The direct connection to Telegram was reset during the MTProto handshake (ECONNRESET). No TELEGRAM_PROXY_URL is configured, so check this PC’s network route or configure a trusted Telegram-compatible proxy. API credentials have not yet been checked.', undefined, true)
   }
   if (code === 'ETIMEDOUT' || code === 'ESOCKETTIMEDOUT') {
     return new TelegramIntegrationError(504, env.TELEGRAM_PROXY_URL
       ? 'Timed out connecting to Telegram through the configured proxy. Check that the provider supports Telegram MTProto over TCP 443.'
-      : 'Timed out connecting directly to Telegram. No TELEGRAM_PROXY_URL is configured, so TeleCRM is using this PC’s network route. Connect NordVPN on this PC and ensure Node.js traffic is included, or configure a Telegram-compatible proxy. No login code was requested.')
+      : 'Timed out connecting directly to Telegram. No TELEGRAM_PROXY_URL is configured, so TeleCRM is using this PC’s network route. Connect a VPN on this PC and ensure Node.js traffic is included, or configure a Telegram-compatible proxy. No login code was requested.', undefined, true)
   }
   if (timedOut) {
     return new TelegramIntegrationError(504, env.TELEGRAM_PROXY_URL
       ? 'The Telegram data-center connection timed out through the configured proxy. Check that the provider allows Telegram MTProto over TCP 443.'
-      : 'The direct connection to a Telegram data center timed out. No TELEGRAM_PROXY_URL is configured, so TeleCRM is using this PC’s network route. Connect NordVPN on this PC and ensure Node.js traffic is included, or configure a Telegram-compatible proxy. No login code was requested.')
+      : 'The direct connection to a Telegram data center timed out. No TELEGRAM_PROXY_URL is configured, so TeleCRM is using this PC’s network route. Connect a VPN on this PC and ensure Node.js traffic is included, or configure a Telegram-compatible proxy. No login code was requested.', undefined, true)
   }
   if (code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH') {
-    return new TelegramIntegrationError(502, `Could not reach Telegram through the configured proxy (${code}). Check the proxy endpoint and its Telegram route support.`)
+    return new TelegramIntegrationError(502, env.TELEGRAM_PROXY_URL
+      ? `Could not reach Telegram through the configured proxy (${code}). Check the proxy endpoint and its Telegram route support.`
+      : `Could not reach Telegram over this PC’s direct network route (${code}). Check the network route or configure a trusted Telegram-compatible proxy.`, undefined, true)
   }
   return undefined
 }
@@ -248,7 +257,7 @@ function telegramError(error: unknown) {
   if (error instanceof PhoneNumberBannedError) return new TelegramIntegrationError(403, 'Telegram does not allow this phone number to sign in.')
   if (error instanceof PhoneNumberFloodError) return new TelegramIntegrationError(429, 'Telegram is temporarily limiting login attempts for this phone number.')
   if (error instanceof FloodWaitError) {
-    return new TelegramIntegrationError(429, `Telegram asked this account to wait ${error.seconds} seconds before trying again.`, error.seconds)
+    return new TelegramIntegrationError(429, `Telegram asked this account to wait ${error.seconds} seconds before trying again.`, error.seconds, true)
   }
   if (error instanceof Error && /PHONE_NUMBER_UNOCCUPIED|AUTH_SIGN_UP_REQUIRED/i.test(error.message)) {
     return new TelegramIntegrationError(400, 'This phone number is not registered with Telegram. Account sign-up is not supported here.')
@@ -311,7 +320,7 @@ export async function restorePreviouslyConnectedTelegramAccounts() {
   const { rows } = await pool.query<{ id: string }>(
     `SELECT a.id FROM telegram_accounts a
      JOIN telegram_account_sessions s ON s.account_id = a.id
-     WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.connection_status = 'connected'
+     WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.connection_status IN ('connected', 'error')
      ORDER BY a.created_at`,
   )
   for (const { id } of rows) {
@@ -326,12 +335,21 @@ export async function restorePreviouslyConnectedTelegramAccounts() {
         [id, restored.telegramUserId, restored.username || null],
       )
     } catch (error) {
-      console.error(`Could not restore saved Telegram session for account ${id}:`, error)
-      await pool.query(
-        `UPDATE telegram_accounts SET status = 'inactive', connection_status = 'disconnected', updated_at = now()
-         WHERE id = $1 AND deleted_at IS NULL`,
-        [id],
-      )
+      if (error instanceof TelegramIntegrationError && error.transient) {
+        console.warn(`Could not restore Telegram account ${id} due to a temporary connection issue; retaining its saved session:`, error.message)
+        await pool.query(
+          `UPDATE telegram_accounts SET status = 'active', connection_status = 'error', updated_at = now()
+           WHERE id = $1 AND deleted_at IS NULL`,
+          [id],
+        )
+      } else {
+        console.error(`Could not restore saved Telegram session for account ${id}:`, error)
+        await pool.query(
+          `UPDATE telegram_accounts SET status = 'inactive', connection_status = 'disconnected', updated_at = now()
+           WHERE id = $1 AND deleted_at IS NULL`,
+          [id],
+        )
+      }
       await pool.query(
         `UPDATE campaigns SET status = 'paused', updated_at = now()
          WHERE status IN ('scheduled', 'running')

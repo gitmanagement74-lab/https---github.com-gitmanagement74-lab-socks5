@@ -105,7 +105,8 @@ async function recordSkipped(job: DeliveryJob, reason: string) {
 }
 
 type UnavailableAccount = {
-  status: 'inactive' | 'restricted'
+  status: 'active' | 'inactive' | 'restricted'
+  connectionStatus: 'disconnected' | 'error'
 }
 
 async function recordFailure(job: DeliveryJob, reason: string, unavailableAccount?: UnavailableAccount) {
@@ -122,10 +123,10 @@ async function recordFailure(job: DeliveryJob, reason: string, unavailableAccoun
     )
     if (unavailableAccount) {
       await client.query(
-        `UPDATE telegram_accounts SET status = $2, connection_status = 'disconnected',
+        `UPDATE telegram_accounts SET status = $2, connection_status = $3,
            cooldown_until = NULL, updated_at = now()
          WHERE id = $1 AND deleted_at IS NULL`,
-        [job.account_id, unavailableAccount.status],
+        [job.account_id, unavailableAccount.status, unavailableAccount.connectionStatus],
       )
     }
     await finalizeCampaignIfDone(client, job.campaign_id)
@@ -277,9 +278,11 @@ async function processNextMessage() {
       return
     }
     const unavailableAccount = error instanceof TelegramIntegrationError && error.status === 403
-      ? { status: 'restricted' as const }
-      : error instanceof TelegramIntegrationError && error.status >= 500
-        ? { status: 'inactive' as const }
+      ? { status: 'restricted' as const, connectionStatus: 'disconnected' as const }
+      : error instanceof TelegramIntegrationError && error.transient
+        ? { status: 'active' as const, connectionStatus: 'error' as const }
+        : error instanceof TelegramIntegrationError && error.status >= 500
+          ? { status: 'inactive' as const, connectionStatus: 'disconnected' as const }
         : undefined
     await recordFailure(job, reason, unavailableAccount)
   } finally {

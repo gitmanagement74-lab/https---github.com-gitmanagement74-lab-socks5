@@ -7,8 +7,25 @@ try {
   const migrationDirectory = new URL('../server/migrations/', import.meta.url)
   const migrations = (await readdir(migrationDirectory)).filter((file) => /^\d+_.+\.sql$/.test(file)).sort()
   for (const migrationName of migrations) {
+    if (migrationName === '009_release_deleted_telegram_account_ids.sql') {
+      database.prepare(
+        `INSERT INTO telegram_accounts (id, account_name, telegram_user_id, deleted_at)
+         VALUES (?, 'Previously removed account', 'schema-check-telegram-id', CURRENT_TIMESTAMP)`,
+      ).run('80000000-0000-4000-8000-000000000001')
+    }
     database.exec(await readFile(new URL(migrationName, migrationDirectory), 'utf8'))
   }
+
+  const releasedTelegramId = database.prepare(
+    'SELECT telegram_user_id FROM telegram_accounts WHERE id = ?',
+  ).get('80000000-0000-4000-8000-000000000001')
+  if (releasedTelegramId?.telegram_user_id !== null) {
+    throw new Error('Removed Telegram accounts must release their Telegram user ID.')
+  }
+  database.prepare(
+    `INSERT INTO telegram_accounts (id, account_name, telegram_user_id)
+     VALUES (?, 'Re-added account', 'schema-check-telegram-id')`,
+  ).run('80000000-0000-4000-8000-000000000002')
 
   const recipientId = '30000000-0000-4000-8000-000000000001'
   database.prepare('INSERT INTO recipients (id, first_name, telegram_username, phone_number) VALUES (?, ?, ?, ?)').run(recipientId, 'Schema Check', 'schema_check_user', '+15551234567')
@@ -71,7 +88,7 @@ try {
   const delivery = database.prepare('SELECT claimed_at, attempt_count FROM campaign_messages WHERE campaign_id = ?').get(campaignId)
   if (!delivery.claimed_at || delivery.attempt_count !== 1) throw new Error('Campaign delivery lease columns are missing.')
 
-  console.info('SQLite schema checks passed: migrations, consent, phone suppression, unique recipients, and campaign delivery state.')
+  console.info('SQLite schema checks passed: migrations, Telegram account identity reuse, consent, phone suppression, unique recipients, and campaign delivery state.')
 } finally {
   database.close()
 }

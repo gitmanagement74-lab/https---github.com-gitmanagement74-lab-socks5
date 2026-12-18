@@ -388,12 +388,12 @@ th:last-child,td:last-child { padding-right: 14px; }
 .phone-checker-card { margin-bottom: 14px; }
 .phone-check-form { display: grid; gap: 12px; padding: 17px; }
 .phone-check-form textarea { resize: vertical; font: 11px/1.6 'DM Sans',sans-serif; }
-.inbox-panel { min-height: 510px; }
+.inbox-panel { height: min(680px, calc(100dvh - 285px)); min-height: 380px; display: flex; flex-direction: column; }
 .inbox-toolbar { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; padding: 12px 14px; border-bottom: 1px solid #252933; }
 .inbox-toolbar .field { min-width: min(320px,65%); }
 .inbox-toolbar > span { align-self: center; color: #858c9a; font-size: 9px; }
-.inbox-layout { min-height: 440px; display: grid; grid-template-columns: minmax(240px,.75fr) minmax(0,1.6fr); }
-.conversation-list { max-height: 560px; overflow-y: auto; border-right: 1px solid #252933; }
+.inbox-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(240px,.75fr) minmax(0,1.6fr); }
+.conversation-list { min-height: 0; overflow-y: auto; border-right: 1px solid #252933; }
 .conversation-item { width: 100%; display: flex; align-items: flex-start; gap: 9px; padding: 12px; border: 0; border-bottom: 1px solid #22252e; color: inherit; background: transparent; text-align: left; cursor: pointer; }
 .conversation-item:hover,.conversation-item.active { background: #1a1e29; }
 .conversation-avatar { width: 29px; height: 29px; display: grid; place-items: center; flex: none; border-radius: 50%; color: #9eb9f7; background: #28334a; }
@@ -402,16 +402,16 @@ th:last-child,td:last-child { padding-right: 14px; }
 .conversation-copy span { overflow: hidden; color: #8d94a2; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-copy small { overflow: hidden; color: #697180; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-unread { display: grid; min-width: 18px; height: 18px; place-items: center; padding: 0 4px; border-radius: 10px; color: #fff; background: #4278ed; font-size: 8px; }
-.conversation-detail { min-width: 0; display: flex; flex-direction: column; }
+.conversation-detail { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .conversation-detail-heading { padding: 14px 16px; border-bottom: 1px solid #252933; }
 .conversation-detail-heading strong { color: #e2e6ee; font-size: 10px; }
 .conversation-detail-heading span { color: #7c8492; font-size: 8.5px; }
-.message-history { flex: 1; min-height: 250px; max-height: 470px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; padding: 14px; }
+.message-history { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; padding: 14px; }
 .chat-message { max-width: min(82%,540px); padding: 9px 11px; border: 1px solid #303440; border-radius: 9px 9px 9px 2px; color: #d3d8e2; background: #1b1f28; }
 .chat-message.outgoing { align-self: flex-end; border-color: #31503f; border-radius: 9px 9px 2px 9px; background: #1b2b25; }
 .chat-message p { margin: 0; font-size: 10px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-message small { display: block; margin-top: 5px; color: #778091; font-size: 8px; }
-.reply-form { display: flex; align-items: flex-end; gap: 8px; padding: 12px; border-top: 1px solid #252933; }
+.reply-form { flex: none; display: flex; align-items: flex-end; gap: 8px; padding: 12px; border-top: 1px solid #252933; background: #13161d; }
 .reply-form textarea { flex: 1; min-width: 0; resize: vertical; padding: 9px 10px; border: 1px solid #343844; border-radius: 6px; outline: 0; color: #e4e7ef; background: #101218; font: 10px/1.5 'DM Sans',sans-serif; }
 .reply-form textarea:focus { border-color: #547fd7; }
 .link-title-cell { max-width: 360px; }
@@ -457,8 +457,9 @@ th:last-child,td:last-child { padding-right: 14px; }
   .module-form,.user-create-form { grid-template-columns: 1fr; }
   .module-form .full { grid-column: auto; }
   .plan-summary { align-items: flex-start; flex-direction: column; }
-  .inbox-layout { grid-template-columns: 1fr; }
-  .conversation-list { max-height: 240px; border-right: 0; border-bottom: 1px solid #252933; }
+  .inbox-panel { height: min(680px, calc(100dvh - 270px)); min-height: 360px; }
+  .inbox-layout { grid-template-columns: 1fr; grid-template-rows: minmax(120px, .4fr) minmax(0,1fr); }
+  .conversation-list { border-right: 0; border-bottom: 1px solid #252933; }
   .inbox-toolbar { align-items: stretch; flex-direction: column; }
   .inbox-toolbar .field { min-width: 100%; }
   .user-row { grid-template-columns: 1fr; }
