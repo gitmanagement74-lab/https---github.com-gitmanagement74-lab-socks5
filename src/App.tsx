@@ -632,10 +632,10 @@ function TelegramAccounts({ accounts, onAdd, onImportZip, onRemove, onRefresh, o
     try {
       const { phoneNumbers, unmatchedEntries } = await extractPhoneNumbersFromZip(file)
       if (!phoneNumbers.length) {
-        throw new Error('No international phone numbers were found in the ZIP filenames.')
+        throw new Error('No international phone numbers were found in the ZIP entry names or account folders.')
       }
       const confirmed = window.confirm(
-        `Found ${phoneNumbers.length} unique international phone number(s). Import them as disconnected account records? Only ZIP filenames are read; session contents are ignored. Each account must be connected using the normal Telegram sign-in flow.`,
+        `Found ${phoneNumbers.length} unique international phone number(s). Import them as disconnected account records? Only ZIP entry and account folder names are read; session contents are ignored. Each account must be connected using the normal Telegram sign-in flow.`,
       )
       if (!confirmed) return
 
@@ -660,7 +660,7 @@ function TelegramAccounts({ accounts, onAdd, onImportZip, onRemove, onRefresh, o
 
   return <>
     <PageTitle eyebrow="CONNECTIONS" title="Telegram Accounts" description="Manage account records and review their connection status." action={<div className="row-actions"><label className="button button-secondary file-button"><ArrowDownToLine size={15} />{importingZip ? 'Reading ZIP…' : 'Import ZIP'}<input type="file" accept=".zip,application/zip" disabled={importingZip} onChange={(event) => { const file = event.target.files?.[0]; event.currentTarget.value = ''; if (file) void importZip(file) }} /></label><button className="button button-primary" onClick={onAdd}><Plus size={16} /> Add Account</button></div>} />
-    <div className="notice"><LockKeyhole size={16} /><span>ZIP import reads phone numbers from filenames only; session contents are ignored. Imported accounts must be connected through the normal Telegram sign-in flow. Login codes and two-step passwords are never stored.</span></div>
+    <div className="notice"><LockKeyhole size={16} /><span>ZIP import reads phone numbers from entry names and numeric top-level account folders; session contents are ignored. Imported accounts must be connected through the normal Telegram sign-in flow. Login codes and two-step passwords are never stored.</span></div>
     <div className="account-stats">
       <div><span>Total accounts</span><strong>{accounts.length}</strong></div>
       <div><span>Connected</span><strong className="green-text">{connected}</strong></div>

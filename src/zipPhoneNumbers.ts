@@ -5,7 +5,12 @@ const CENTRAL_DIRECTORY_ENTRY_SIGNATURE = 0x02014b50
 
 function phoneNumbersInPath(path: string) {
   const phoneNumbers = new Set<string>()
-  for (const component of path.split(/[\\/]/)) {
+  const components = path.split(/[\\/]/)
+  const accountFolder = components[0]
+  if (accountFolder && /^[1-9]\d{6,14}$/.test(accountFolder)) {
+    phoneNumbers.add(`+${accountFolder}`)
+  }
+  for (const component of components) {
     const name = component.replace(/\.[^.]+$/, '')
     const candidates = name.match(/(?:\+|00)[\d\s()._-]+/g) ?? []
     for (const candidate of candidates) {

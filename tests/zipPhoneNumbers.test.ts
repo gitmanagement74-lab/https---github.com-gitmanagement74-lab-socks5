@@ -37,6 +37,20 @@ test('extracts unique international phone numbers from ZIP entry names only', as
   assert.equal(result.unmatchedEntries, 1)
 })
 
+test('extracts numbers from numeric top-level account folders, not numeric filenames', async () => {
+  const archive = zipWithNames([
+    '919876543210/tdata/key_datas',
+    '919876543210/2FA.txt',
+    '441234567890/tdata/maps',
+    'README/123456789012.txt',
+  ])
+
+  const result = await extractPhoneNumbersFromZip(archive)
+
+  assert.deepEqual(result.phoneNumbers.sort(), ['+441234567890', '+919876543210'])
+  assert.equal(result.unmatchedEntries, 1)
+})
+
 test('rejects invalid ZIP data', async () => {
   await assert.rejects(
     extractPhoneNumbersFromZip(new Blob(['not a zip'])),
