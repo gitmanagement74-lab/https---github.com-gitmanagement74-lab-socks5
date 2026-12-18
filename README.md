@@ -20,6 +20,22 @@ To initialize the database without starting the app, run `npm run db:migrate`. A
 
 The API listens on `127.0.0.1:3001` by default. Same-origin requests are accepted; `APP_ORIGINS` must include any separate frontend origins. SQLite is a single-machine database; back up the database while the app is stopped.
 
+### Run a production build on another PC
+
+1. Clone or copy the project source, including `server/migrations/`. Those SQL files are tracked by Git; `.gitignore` excludes generated `build/` output and the local `data/` database, not migrations.
+2. Install Node.js 22.13+ and npm, copy `.env.example` to `.env`, and set a unique `BOOTSTRAP_ADMIN_PASSWORD`.
+3. From the project directory, run:
+
+   ```powershell
+   npm install
+   npm run build
+   npm run start
+   ```
+
+   The build copies SQL migrations into `build/server/migrations/`. On startup, the app creates a fresh local database if needed and applies every migration not already listed in `schema_migrations`. You normally do not need to run `npm run db:migrate` separately.
+
+Each PC uses its own ignored `data/` database unless you deliberately transfer a backup while the app is stopped. To restore encrypted Telegram sessions on another PC, also configure the same private `TELEGRAM_SESSION_ENCRYPTION_KEY`; keep it and all `.env` values secret.
+
 ## Cloudflare Tunnel deployment
 
 The Docker Compose setup runs TeleCRM with a persistent SQLite volume and exposes it through an outbound Cloudflare Tunnel. The app port is not published on the VM, so no inbound firewall ports are needed. A stable public hostname requires a domain active in your Cloudflare account; Cloudflare Quick Tunnels use temporary hostnames and are not suitable for this persistent deployment.

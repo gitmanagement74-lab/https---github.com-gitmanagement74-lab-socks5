@@ -12,7 +12,7 @@
     "dev:web": "vite",
     "db:migrate": "tsx server/migrate.ts",
     "db:check": "node scripts/check-schema.mjs",
-    "build": "tsc -b && tsc -p tsconfig.server.json --noEmit false --outDir build && vite build",
+    "build": "tsc -b && tsc -p tsconfig.server.json --noEmit false --outDir build && node scripts/copy-migrations.mjs && vite build",
     "typecheck:server": "tsc -p tsconfig.server.json --noEmit",
     "lint": "oxlint",
     "test": "tsx --test server/campaignAssignment.test.ts server/inboxCutoff.test.ts server/messagePersonalization.test.ts tests/zipPhoneNumbers.test.ts",
